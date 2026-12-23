@@ -60,7 +60,7 @@ vm:
 	$(MIA) vm --dtb $(DTB) --payload $(OUT)/payload.bin
 
 # Print the report without failing, so `make all` shows the whole pipeline.
-preflight-report:
+preflight-report: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine_sprout/soc.dtsi
 	-$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
 		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
 		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
@@ -74,7 +74,7 @@ preflight-report:
 # package, and the payload carve-out is in the loader.  Without them the gate fails on
 # the reference phone's gic_redist -- which is the honest answer, since that is what
 # would actually run.
-check:
+check: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine_sprout/soc.dtsi
 	$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
 		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
 		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
