@@ -60,22 +60,42 @@ CHANGES = (
 \t\tbest_size = MAX_MEM_SIZE;
 \t\t/*
 \t\t * A forced base is subject to the same two limits as the largest free block:
-\t\t * it must not cover the payload reservation, and it must not run past the top
-\t\t * of the RAM.  Without this, physbase= inside the RAM put the kernel's window
+\t\t * it must not run past the top of the RAM, and it must not cover the payload
+\t\t * reservation.  Without this, physbase= inside the RAM put the kernel's window
 \t\t * over the payload it was started with, and a base near the top of a 4 GiB
 \t\t * board asked for a window past the end of the RAM, which allocate_pages()
 \t\t * refused with "no free range".
+\t\t *
+\t\t * Every comparison below is a subtraction, never a sum: best_size is
+\t\t * MAX_MEM_SIZE (7.75 GB) and best_base is a 64-bit address, so
+\t\t * best_base + best_size can wrap, and a wrapped sum passes a ">" test and
+\t\t * hands the kernel a window that does not exist.
 \t\t */
-\t\tif (ram_top != 0 && best_base + best_size > ram_top) {
-\t\t\tbest_size = ram_top - best_base;
+\t\tif (ram_top != 0) {
+\t\t\tif (best_base >= ram_top) {
+\t\t\t\tbest_size = 0;          /* nothing of the RAM is left above it */
+\t\t\t} else if (ram_top - best_base < best_size) {
+\t\t\t\tbest_size = ram_top - best_base;
+\t\t\t}
 \t\t}
-\t\tif (best_base < pay_hi && best_base + best_size > pay_lo) {
-\t\t\t/* keep the larger of what is left below the reservation and above it */
+\t\tif (best_size != 0 && best_base < pay_hi &&
+\t\t    (best_base >= pay_lo || best_size > pay_lo - best_base)) {
+\t\t\t/*
+\t\t\t * The part above the reservation starts at its end rounded up to the
+\t\t\t * alignment the kernel maps in, and its size is measured from that rounded
+\t\t\t * start.  Measuring it from the unrounded pay_hi would let best_base +
+\t\t\t * best_size run past the end of the RAM whenever pay_hi is not aligned.
+\t\t\t */
+\t\t\tuint64_t aligned_hi = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+\t\t\t/* what is left of the window below the reservation, and above it */
 \t\t\tuint64_t below = best_base < pay_lo ? pay_lo - best_base : 0;
-\t\t\tuint64_t above = best_base + best_size > pay_hi
-\t\t\t\t? best_base + best_size - pay_hi : 0;
+\t\t\tif (below > best_size) {
+\t\t\t\tbelow = best_size;
+\t\t\t}
+\t\t\tuint64_t above = aligned_hi - best_base >= best_size
+\t\t\t\t? 0 : best_size - (aligned_hi - best_base);
 \t\t\tif (above > below) {
-\t\t\t\tbest_base = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+\t\t\t\tbest_base = aligned_hi;
 \t\t\t\tbest_size = above;
 \t\t\t} else {
 \t\t\t\tbest_size = below;
@@ -105,9 +125,7 @@ block already gets: clamp to the top of the RAM the firmware reports, and split 
 the payload reservation.
 
 ---
- arch/arm64/boot/src/window.c | 26 +++++++++++++++++++++++++-
- 1 file changed, 25 insertions(+), 1 deletion(-)
-
+@@DIFFSTAT@@
 """
 
 
@@ -146,8 +164,17 @@ def main() -> int:
         print("mia: nothing changed", file=sys.stderr)
         return 1
 
+    # The diffstat is counted from the body, not written by hand: a stale count is the
+    # kind of detail that makes a patch look reviewed when it was not.
+    added = sum(1 for l in body.splitlines() if l.startswith("+") and not l.startswith("+++"))
+    removed = sum(1 for l in body.splitlines() if l.startswith("-") and not l.startswith("---"))
+    marks = "+" * added + "-" * removed
+    diffstat = (" arch/arm64/boot/src/window.c | %d %s\n"
+                " 1 file changed, %d insertions(+), %d deletion(-)\n"
+                % (added + removed, marks, added, removed))
+
     with open(args.out, "w", encoding="utf-8") as fh:
-        fh.write(HEADER)
+        fh.write(HEADER.replace("@@DIFFSTAT@@", diffstat))
         fh.write(body)
     print("%s: %d bytes, %d added lines"
           % (args.out, len(HEADER) + len(body),

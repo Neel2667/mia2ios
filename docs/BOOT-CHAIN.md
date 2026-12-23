@@ -102,6 +102,22 @@ the loader takes by default, and the patch closes the one path that bypasses it.
    `allocate_pages(AllocateAddress, ...)` then failed with "no free range". The patch
    clamps a forced window to the RAM the memory map actually offers.
 
+Both are written as subtractions, never sums. `best_size` is `MAX_MEM_SIZE` and
+`best_base` is a 64-bit address, so `best_base + best_size` can wrap, and a wrapped sum
+passes a `>` test and hands the kernel a window that does not exist. The clamp is
+therefore `ram_top - best_base < best_size`, guarded by `best_base >= ram_top` so the
+subtraction cannot underflow to a huge unsigned value.
+
+The part of the window *above* the reservation is measured from `pay_hi` rounded **up**
+to `BASE_ALIGN`, not from `pay_hi` itself. Measuring it from the unrounded end lets
+`best_base + best_size` run past the top of the RAM whenever `pay_hi` is not already
+aligned -- which is the case on this phone, where the reservation ends at 0xF4000100.
+
+`tests/c/forced_window.c.in` compiles the exact lines the patch adds and runs seven
+cases against them, including both of the above; the same harness run against the
+arithmetic the patch replaced fails, which is what makes it a test rather than a
+demonstration.
+
 The patch does **not** add a timer INTID, and it cannot: `struct platform`
 (`src/platform.h`) has no such field, and `platforms.h` is generated from the board
 package by `tools/boards.py gen`. The timer's INTID is compiled into the kernel, in

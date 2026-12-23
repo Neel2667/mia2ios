@@ -1,0 +1,138 @@
+/*
+ * tests/c/forced_window.c.in -- the harness for the patched forced-base logic.
+ *
+ * This is a template: tests/test_all.py fills in the marker below with the lines the
+ * loader patch actually adds, compiles the result, and runs it.  So the test is of the C the
+ * patch produces, not of a Python imitation of it.
+ *
+ * The block is the one in choose_window()'s `else if (pi->forced_base != 0)` arm, which
+ * applies the two limits the largest-free-block path already had: stay inside the RAM
+ * the firmware reports, and stay off the payload reservation.
+ *
+ * The cases are the ones a review would ask about:
+ *   - a forced base at or past the top of the RAM, where `ram_top - best_base` would
+ *     underflow if it were not guarded;
+ *   - a payload reservation whose end is not aligned to BASE_ALIGN, where measuring the
+ *     window above it from the unrounded pay_hi lets the window run past the RAM;
+ *   - the ordinary cases, so the fix does not break what already worked.
+ */
+#include <stdint.h>
+#include <stdio.h>
+
+#define BASE_ALIGN        0x02000000ULL   /* 32 MB, as the loader has it */
+#define MAX_MEM_SIZE      0x1F0000000ULL  /* 7.75 GB, as the loader has it */
+
+static int failures;
+
+static void
+check(const char *what, int ok, uint64_t base, uint64_t size, uint64_t ram_top)
+{
+	if (ok) {
+		printf("  ok   %-42s base %#llx size %#llx\n", what,
+		       (unsigned long long)base, (unsigned long long)size);
+	} else {
+		printf("  FAIL %-42s base %#llx size %#llx (ram_top %#llx)\n", what,
+		       (unsigned long long)base, (unsigned long long)size,
+		       (unsigned long long)ram_top);
+		failures++;
+	}
+}
+
+static void
+apply_forced(uint64_t ram_top, uint64_t pay_lo, uint64_t pay_hi, uint64_t forced_base,
+             uint64_t *out_base, uint64_t *out_size)
+{
+	uint64_t best_base = forced_base;
+	uint64_t best_size = MAX_MEM_SIZE;
+
+	/* BEGIN PATCHED BLOCK */
+@@PATCHED_BLOCK@@
+	/* END PATCHED BLOCK */
+
+	*out_base = best_base;
+	*out_size = best_size;
+}
+
+/* The window must never run past the RAM, and never cover the reservation. */
+static int
+inside_ram(uint64_t base, uint64_t size, uint64_t ram_top)
+{
+	return size == 0 || (base + size) <= ram_top;
+}
+
+static int
+clear_of_payload(uint64_t base, uint64_t size, uint64_t pay_lo, uint64_t pay_hi)
+{
+	if (size == 0) {
+		return 1;
+	}
+	return (base + size) <= pay_lo || base >= pay_hi;
+}
+
+int
+main(void)
+{
+	const uint64_t ram_lo = 0x80000000ULL;
+	const uint64_t ram_top = 0x180000000ULL;   /* 4 GiB of RAM at 0x80000000 */
+	const uint64_t pay_lo = 0xF0000000ULL;
+	const uint64_t pay_hi = 0xF4000000ULL;     /* aligned to BASE_ALIGN */
+	const uint64_t pay_hi_unaligned = 0xF4000100ULL;
+	uint64_t base, size;
+
+	printf("RAM %#llx-%#llx, payload %#llx-%#llx\n",
+	       (unsigned long long)ram_lo, (unsigned long long)ram_top,
+	       (unsigned long long)pay_lo, (unsigned long long)pay_hi);
+
+	/* 1. A forced base at the top of the RAM: nothing is left above it.  The
+	 *    subtraction `ram_top - best_base` is zero here, and one lower would
+	 *    underflow to a huge unsigned value. */
+	apply_forced(ram_top, pay_lo, pay_hi, ram_top, &base, &size);
+	check("forced base == ram_top", size == 0, base, size, ram_top);
+
+	/* 2. A forced base past the top of the RAM: same, and it must not underflow. */
+	apply_forced(ram_top, pay_lo, pay_hi, ram_top + 0x10000000ULL, &base, &size);
+	check("forced base > ram_top", size == 0, base, size, ram_top);
+
+	/* 3. An unaligned reservation end.  The window above it has to be measured
+	 *    from the aligned start, or it runs past the top of the RAM. */
+	apply_forced(ram_top, pay_lo, pay_hi_unaligned, pay_lo, &base, &size);
+	check("unaligned pay_hi, forced base at pay_lo",
+	      inside_ram(base, size, ram_top) && clear_of_payload(base, size, pay_lo, pay_hi_unaligned),
+	      base, size, ram_top);
+	check("  ... and it is above the reservation",
+	      size == 0 || base >= pay_hi_unaligned, base, size, ram_top);
+
+	/* 4. An unaligned reservation end, forced base below it: the larger of the
+	 *    two parts has to win, and still stay inside the RAM. */
+	apply_forced(ram_top, pay_lo, pay_hi_unaligned, ram_lo, &base, &size);
+	check("unaligned pay_hi, forced base at ram_lo",
+	      inside_ram(base, size, ram_top) && clear_of_payload(base, size, pay_lo, pay_hi_unaligned),
+	      base, size, ram_top);
+
+	/* 5. The ordinary case: a forced base below the reservation keeps the part
+	 *    above it, which is the larger one on a 4 GiB board. */
+	apply_forced(ram_top, pay_lo, pay_hi, ram_lo, &base, &size);
+	check("forced base at ram_lo, aligned pay_hi",
+	      inside_ram(base, size, ram_top) && clear_of_payload(base, size, pay_lo, pay_hi),
+	      base, size, ram_top);
+	check("  ... and it lands above the reservation",
+	      size == 0 || base >= pay_hi, base, size, ram_top);
+
+	/* 6. A forced base near the top of the RAM is clamped to it, not past it. */
+	apply_forced(ram_top, pay_lo, pay_hi, 0x170000000ULL, &base, &size);
+	check("forced base near ram_top",
+	      inside_ram(base, size, ram_top), base, size, ram_top);
+
+	/* 7. A forced base inside the reservation is moved out of it. */
+	apply_forced(ram_top, pay_lo, pay_hi, 0xF2000000ULL, &base, &size);
+	check("forced base inside the reservation",
+	      inside_ram(base, size, ram_top) && clear_of_payload(base, size, pay_lo, pay_hi),
+	      base, size, ram_top);
+
+	if (failures) {
+		printf("%d case(s) FAILED\n", failures);
+		return 1;
+	}
+	printf("all cases passed\n");
+	return 0;
+}

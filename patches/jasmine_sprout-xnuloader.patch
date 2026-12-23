@@ -18,8 +18,8 @@ block already gets: clamp to the top of the RAM the firmware reports, and split 
 the payload reservation.
 
 ---
- arch/arm64/boot/src/window.c | 26 +++++++++++++++++++++++++-
- 1 file changed, 25 insertions(+), 1 deletion(-)
+ arch/arm64/boot/src/window.c | 47 +++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 47 insertions(+), 0 deletion(-)
 
 --- a/arch/arm64/boot/src/window.c
 +++ b/arch/arm64/boot/src/window.c
@@ -41,28 +41,48 @@ the payload reservation.
  		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
  		if (lo < pay_hi && hi > pay_lo) {
  			/* (the larger of what is left below it and above it; either may be nothing, and neither sum wraps) */
-@@ -103,6 +107,29 @@
+@@ -103,6 +107,49 @@
  	} else if (pi->forced_base != 0) {
  		best_base = pi->forced_base;
  		best_size = MAX_MEM_SIZE;
 +		/*
 +		 * A forced base is subject to the same two limits as the largest free block:
-+		 * it must not cover the payload reservation, and it must not run past the top
-+		 * of the RAM.  Without this, physbase= inside the RAM put the kernel's window
++		 * it must not run past the top of the RAM, and it must not cover the payload
++		 * reservation.  Without this, physbase= inside the RAM put the kernel's window
 +		 * over the payload it was started with, and a base near the top of a 4 GiB
 +		 * board asked for a window past the end of the RAM, which allocate_pages()
 +		 * refused with "no free range".
++		 *
++		 * Every comparison below is a subtraction, never a sum: best_size is
++		 * MAX_MEM_SIZE (7.75 GB) and best_base is a 64-bit address, so
++		 * best_base + best_size can wrap, and a wrapped sum passes a ">" test and
++		 * hands the kernel a window that does not exist.
 +		 */
-+		if (ram_top != 0 && best_base + best_size > ram_top) {
-+			best_size = ram_top - best_base;
++		if (ram_top != 0) {
++			if (best_base >= ram_top) {
++				best_size = 0;          /* nothing of the RAM is left above it */
++			} else if (ram_top - best_base < best_size) {
++				best_size = ram_top - best_base;
++			}
 +		}
-+		if (best_base < pay_hi && best_base + best_size > pay_lo) {
-+			/* keep the larger of what is left below the reservation and above it */
++		if (best_size != 0 && best_base < pay_hi &&
++		    (best_base >= pay_lo || best_size > pay_lo - best_base)) {
++			/*
++			 * The part above the reservation starts at its end rounded up to the
++			 * alignment the kernel maps in, and its size is measured from that rounded
++			 * start.  Measuring it from the unrounded pay_hi would let best_base +
++			 * best_size run past the end of the RAM whenever pay_hi is not aligned.
++			 */
++			uint64_t aligned_hi = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
++			/* what is left of the window below the reservation, and above it */
 +			uint64_t below = best_base < pay_lo ? pay_lo - best_base : 0;
-+			uint64_t above = best_base + best_size > pay_hi
-+				? best_base + best_size - pay_hi : 0;
++			if (below > best_size) {
++				below = best_size;
++			}
++			uint64_t above = aligned_hi - best_base >= best_size
++				? 0 : best_size - (aligned_hi - best_base);
 +			if (above > below) {
-+				best_base = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
++				best_base = aligned_hi;
 +				best_size = above;
 +			} else {
 +				best_size = below;

@@ -16,8 +16,9 @@ Every line below is checked by `make check`, which exits non-zero if any of it i
 | The payload address is inside the RAM, 2.25 GiB below its top | computed, and reported as a fact rather than a fault |
 | The loader keeps the kernel's window off the payload | `check_payload_carveout` reads `choose_window` and looks for the split at `pay_lo`/`pay_hi` |
 | The loader patch applies and produces that split | `check_loader_patch` applies it hunk by hunk; `git apply --check` passes against upstream |
+| The patch's arithmetic is right | `tests/c/forced_window.c.in` compiles the lines the patch adds and runs seven cases, including a forced base at the top of the RAM and an unaligned reservation end |
 | The board package carries this chip's `gic_redist`, not the reference phone's | `check_board_package` parses it back and compares with the tree |
-| The timer's INTID is one the tree offers | the tree's `/soc/timer` names PPIs 0–3 (INTIDs 16–19); the kernel's 27 is not among them |
+| The timer's INTID is one the tree offers | the tree's `/soc/timer` names PPIs 0–3 (INTIDs 16–19); the kernel's 27 — the ARM standard's EL1 virtual timer, PPI 11 — is not among them, because Qualcomm wires it to PPI 3 |
 | The secure firmware's block is never mapped | `memory.conf` is generated from the tree and compared with the VM's own unmapped region |
 | The shim is an arm64 Linux Image | `ARMd` at 0x38, `text_offset` 0x40, `image_size` the real size; the VM enters at `text_offset`, as a bootloader does |
 | The shim runs | `make vm` — it reads the tree, walks the payload, reads the distributor and the timer, and reaches its handoff |

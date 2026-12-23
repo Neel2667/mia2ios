@@ -1,31 +1,41 @@
 From: mia2ios
 Subject: [PATCH] gic_v3: make the EL1 virtual timer's INTID this chip's, not the architecture's
 
-GIC_INTID_VTIMER is 27, which is PPI 11 -- the non-secure *physical* timer.  The EL1
-virtual timer is PPI 3, INTID 19.
+GIC_INTID_VTIMER is 27, which is PPI 11.  By the ARM standard that *is* the EL1 virtual
+timer -- the architected timers are PPI 13 (secure physical, INTID 29), PPI 14 (non-secure
+physical, INTID 30), PPI 11 (virtual, INTID 27) and PPI 10 (hypervisor, INTID 26) -- so
+the constant is right for a chip that follows the standard.
 
-On the Xiaomi Mi A2 (jasmine_sprout, SDM660) the phone's own device tree settles it:
-/soc/timer is an arm,armv8-timer node whose interrupts property names PPIs 1, 2, 3 and 0
--- INTIDs 17, 18, 19 and 16 -- and 27 is not among them.  A kernel started with 27 waits
-on an interrupt the chip never raises, and stops at its first tick.
+Qualcomm's SDM660 does not.  Its /soc/timer node names PPIs 1, 2, 3 and 0 -- INTIDs 17,
+18, 19 and 16 -- in the standard binding's order of secure physical, non-secure physical,
+virtual, hypervisor, which puts the EL1 virtual timer on PPI 3, INTID 19.  The 27 that
+gic_v3_irq.c has compiled in is not among them, so a kernel started with it waits on an
+interrupt this chip never raises and stops at its first tick.
+
+The phone's own device tree settles which: /soc/timer on the Mi A2 is an
+arm,armv8-timer node whose interrupts property is those four PPIs, and 27 is absent.
 
 The value is a #define here rather than a platform field: struct platform (src/platform.h)
 has no timer key, and platforms.h is generated from the board package by tools/boards.py
 gen.  So this cannot be carried in board.dts or soc.dtsi -- it has to be a kernel change.
 
 ---
- arch/arm64/kernel/gic_v3_irq.c | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
+ arch/arm64/kernel/gic_v3_irq.c | 8 +++++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
 
 --- a/arch/arm64/kernel/gic_v3_irq.c
 +++ b/arch/arm64/kernel/gic_v3_irq.c
-@@ -75,7 +75,9 @@
+@@ -75,7 +75,13 @@
  
  #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
  #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
 -#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
-+/* The EL1 virtual timer is PPI 3, INTID 19.  27 is PPI 11, the non-secure physical
-+ * timer, and /soc/timer on this phone does not name it. */
++/*
++ * The ARM standard puts the EL1 virtual timer on PPI 11, INTID 27 -- that is what this
++ * define was, and it is right for a chip that follows the standard.  Qualcomm's SDM660
++ * wires it to PPI 3 instead, INTID 19, and this phone's /soc/timer names PPIs 0 to 3
++ * with 27 absent, so at 27 the kernel stops at its first tick.
++ */
 +#define GIC_INTID_VTIMER        19          /* EL1 virtual timer PPI */
  #define GIC_INTID_SPI_MIN       32
  #define GIC_INTID_SPURIOUS_MIN  1020

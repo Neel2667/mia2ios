@@ -15,7 +15,9 @@ rather than about a synthetic blob.  Two of them are the load-bearing ones:
 
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -711,18 +713,18 @@ class LoaderPatchTest(unittest.TestCase):
 
 # --------------------------------------------------------------------------
 class KernelConfigTest(unittest.TestCase):
-    """The kernel config fragment: what is left out, and why."""
+    """The kernel config fragment: its grammar, and what it leaves out.
 
-    @classmethod
-    def setUpClass(cls):
-        path = os.path.join(REPO, "device", "jasmine_sprout", "configs",
-                            "jasmine_sprout.config")
-        with open(path, encoding="utf-8") as fh:
-            cls.text = fh.read()
+    The grammar is the one ``tools/kconfig.py``'s ``read_fragment()`` enforces, and it is
+    strict: every line fullmatches ``CONFIG_NAME=y`` or ``# CONFIG_NAME is not set``, or
+    is a comment, or the file is rejected with a KconfigError.  An earlier version of
+    this file wrote ``CONFIG_QCOM_UFS is not set`` and ``CONFIG_QCOM_CPUFREQ is set``,
+    which match neither form -- upstream would have refused the whole fragment.
+    """
 
-    # The Kconfig symbols the common kernel actually describes, as read out of its
-    # drivers/board/Kconfig and arch/arm64/Kconfig.  A fragment naming anything else is
-    # rejected by tools/kconfig.py, so the names have to be these.
+    #: The Kconfig symbols the common kernel actually describes, as read out of its
+    #: drivers/board/Kconfig and arch/arm64/Kconfig.  A fragment naming anything else is
+    #: rejected by tools/kconfig.py, so the names have to be these.
     REAL_SYMBOLS = {
         "ADRENO_A6XX", "AUDIO_DSP", "BACKLIGHT", "BATTERY_FROM_LOADER", "BT_WCN6750",
         "BT_WCN_UART", "CAMERA_SM7325", "HAPTIC", "IMU_LSM6DSO", "MODEM_SM7325",
@@ -733,26 +735,68 @@ class KernelConfigTest(unittest.TestCase):
         "TOUCH_FT5X06", "TOUCH_FTS", "TOUCH_GOODIX", "WIFI_WCN6750",
     }
 
-    def _names(self):
-        import re
-        return set(re.findall(r"^CONFIG_([A-Z0-9_]+)\s+(?:is set|is not set)",
-                              self.text, re.M))
+    # tools/kconfig.py: re.fullmatch(r'CONFIG_([A-Z0-9_]+)=(y|n)', line) or
+    #                   re.fullmatch(r'# CONFIG_([A-Z0-9_]+) is not set()', line)
+    SET = re.compile(r"CONFIG_([A-Z0-9_]+)=(y|n)")
+    UNSET = re.compile(r"# CONFIG_([A-Z0-9_]+) is not set")
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(REPO, "device", "jasmine_sprout", "configs",
+                            "jasmine_sprout.config")
+        with open(path, encoding="utf-8") as fh:
+            cls.text = fh.read()
+        cls.lines = cls.text.splitlines()
+
+    def _directives(self):
+        """Every directive as (kind, name), and every line that is neither."""
+        directives, bad = [], []
+        for line in self.lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                match = self.UNSET.fullmatch(stripped)
+                if match:
+                    directives.append(("unset", match.group(1)))
+                continue
+            match = self.SET.fullmatch(stripped)
+            if match:
+                directives.append(("set", match.group(1)))
+            else:
+                bad.append(line)
+        return directives, bad
+
+    def test_every_line_is_a_valid_fragment_line(self):
+        """The check that stops the file being rejected by the kernel build."""
+        _, bad = self._directives()
+        self.assertEqual(bad, [], "not CONFIG_NAME=y or '# CONFIG_NAME is not set': %r" % (bad,))
+
+    def test_no_directive_carries_a_trailing_comment(self):
+        # A trailing comment makes the line fail the fullmatch, so the reasons have to go
+        # on their own line above the directive they explain.
+        for line in self.lines:
+            stripped = line.strip()
+            if stripped.startswith("#") or not stripped:
+                continue
+            self.assertNotIn("#", stripped, "a directive with a trailing comment: %r" % line)
 
     def test_every_symbol_is_one_upstream_describes(self):
         # This is the check that stops the fragment from being invented: an earlier
-        # version of this file named CONFIG_HAKIOS_UFS, CONFIG_HAKIOS_IPCC and
+        # version named CONFIG_HAKIOS_UFS, CONFIG_HAKIOS_IPCC and
         # CONFIG_HAKIOS_THERMAL_TM, none of which exist.
-        self.assertEqual(self._names() - self.REAL_SYMBOLS, set())
+        names = {name for _, name in self._directives()[0]}
+        self.assertEqual(names - self.REAL_SYMBOLS, set())
 
     def test_the_reference_phones_drivers_are_left_out(self):
+        unset = {name for kind, name in self._directives()[0] if kind == "unset"}
         for name in ("QCOM_UFS", "ADRENO_A6XX", "TOUCH_GOODIX", "WIFI_WCN6750",
                      "BT_WCN6750", "QCOM_CMD_DB", "QCOM_THERMAL", "MODEM_SM7325"):
-            self.assertIn("CONFIG_%s is not set" % name, self.text,
+            self.assertIn(name, unset,
                           "the reference phone's %s driver must not be started" % name)
 
-    def test_what_is_left_in_is_stated_with_what_it_needs(self):
+    def test_what_is_left_in_is_set(self):
+        set_ = {name for kind, name in self._directives()[0] if kind == "set"}
         for name in ("QCOM_CPUFREQ", "QCOM_SMEM", "QCOM_GLINK", "QCOM_SPMI"):
-            self.assertIn("CONFIG_%s is set" % name, self.text)
+            self.assertIn(name, set_)
 
     def test_it_says_it_has_not_been_compiled(self):
         # The SDK is not available here, so the fragment is a statement of intent.  A
@@ -763,12 +807,112 @@ class KernelConfigTest(unittest.TestCase):
     def test_ipcc_and_aoss_are_not_claimed_as_symbols(self):
         # There is no such Kconfig symbol; saying so is the honest answer, and inventing
         # one would be the kind of claim this file exists to avoid.
-        # Not as a directive -- the comment may name them to say they do not exist.
-        self.assertNotIn("CONFIG_QCOM_IPCC is", self.text)
-        self.assertNotIn("CONFIG_QCOM_AOSS is", self.text)
+        names = {name for _, name in self._directives()[0]}
+        self.assertNotIn("QCOM_IPCC", names)
+        self.assertNotIn("QCOM_AOSS", names)
         self.assertIn("There is no CONFIG_QCOM_IPCC", self.text)
 
     def test_the_timer_is_named_as_a_patch_not_a_symbol(self):
+        names = {name for _, name in self._directives()[0]}
+        self.assertNotIn("QCOM_TIMER", names)
         self.assertIn("GIC_INTID_VTIMER", self.text)
         self.assertIn("jasmine_sprout-gic-vtimer.patch", self.text)
-        self.assertNotIn("CONFIG_QCOM_TIMER", self.text)
+
+    def test_the_timer_comment_says_which_ppi_is_the_standard_one(self):
+        # 27 is the ARM standard's EL1 virtual timer (PPI 11); this chip wires it to
+        # PPI 3.  Saying 27 is a *physical* timer, as an earlier version did, is wrong.
+        self.assertIn("PPI 11", self.text)
+        self.assertIn("INTID 27", self.text)
+        self.assertNotIn("non-secure physical", self.text)
+
+
+# --------------------------------------------------------------------------
+class ForcedWindowCTest(unittest.TestCase):
+    """The loader patch's arithmetic, compiled and run -- not modelled in Python.
+
+    The patch is C, and the bugs a review would look for in it are arithmetic ones: an
+    unsigned subtraction that underflows, a sum that wraps, a size measured from the
+    wrong end of an aligned address.  A Python model of the same logic would test the
+    model.  So this extracts the lines the patch actually adds, compiles them with the
+    system C compiler, and runs them.
+
+    If no compiler is available the tests are skipped, and they say so.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cc = None
+        for candidate in ("cc", "gcc", "clang"):
+            if shutil.which(candidate):
+                cls.cc = candidate
+                break
+        cls.harness_path = os.path.join(REPO, "tests", "c", "forced_window.c.in")
+        with open(cls.harness_path, encoding="utf-8") as fh:
+            cls.harness = fh.read()
+        cls.patch_path = os.path.join(REPO, "patches", "jasmine_sprout-xnuloader.patch")
+        with open(cls.patch_path, encoding="utf-8") as fh:
+            cls.patch = fh.read()
+
+    def _build_and_run(self, block, label):
+        """Compile the harness with `block` filled in, and return (rc, output)."""
+        work = tempfile.mkdtemp(prefix="forced-window-")
+        try:
+            source = self.harness.replace("@@PATCHED_BLOCK@@", block)
+            c_path = os.path.join(work, "forced_window.c")
+            with open(c_path, "w", encoding="utf-8") as fh:
+                fh.write(source)
+            binary = os.path.join(work, "forced_window")
+            build = subprocess.run(
+                [self.cc, "-std=c99", "-Wall", "-Wextra", "-O1", "-o", binary, c_path],
+                capture_output=True, text=True, timeout=120)
+            if build.returncode != 0:
+                return -1, "the %s block did not compile:\n%s" % (label, build.stderr)
+            run = subprocess.run([binary], capture_output=True, text=True, timeout=60)
+            return run.returncode, run.stdout + run.stderr
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _patched_block(self):
+        files = preflight_mod.parse_patch(self.patch)
+        hunks = files["arch/arm64/boot/src/window.c"]
+        # The forced-base block is the hunk that adds the most lines.
+        biggest = max(hunks, key=lambda h: sum(1 for l in h[1:] if l[:1] == "+"))
+        return "\n".join(l[1:] for l in biggest[1:] if l[:1] == "+")
+
+    def test_the_patched_block_compiles_and_passes_every_case(self):
+        if self.cc is None:
+            self.skipTest("no C compiler on this host")
+        rc, output = self._build_and_run(self._patched_block(), "patched")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("all cases passed", output)
+
+    def test_the_block_before_the_fix_fails_the_two_cases(self):
+        """The negative control: the harness has to catch the bugs it was written for.
+
+        This is the arithmetic the patch replaced -- `ram_top - best_base` unguarded,
+        and the size above the reservation measured from the unrounded pay_hi.  If the
+        harness passed this too, it would be testing nothing.
+        """
+        if self.cc is None:
+            self.skipTest("no C compiler on this host")
+        buggy = """\t\tif (ram_top != 0 && best_base + best_size > ram_top) {
+\t\t\tbest_size = ram_top - best_base;
+\t\t}
+\t\tif (best_base < pay_hi && best_base + best_size > pay_lo) {
+\t\t\tuint64_t below = best_base < pay_lo ? pay_lo - best_base : 0;
+\t\t\tuint64_t above = best_base + best_size > pay_hi
+\t\t\t\t? best_base + best_size - pay_hi : 0;
+\t\t\tif (above > below) {
+\t\t\t\tbest_base = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+\t\t\t\tbest_size = above;
+\t\t\t} else {
+\t\t\t\tbest_size = below;
+\t\t\t}
+\t\t}
+"""
+        rc, output = self._build_and_run(buggy, "unfixed")
+        self.assertEqual(rc, 1, "the harness accepted the arithmetic the patch fixed:\n%s" % output)
+        self.assertIn("FAIL", output)
+        # Both of the review's cases, named.
+        self.assertIn("forced base == ram_top", output)
+        self.assertIn("unaligned pay_hi", output)

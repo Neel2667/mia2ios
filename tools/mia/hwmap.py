@@ -280,10 +280,13 @@ def resolve_phandle(fdt: Fdt, phandle: int) -> Optional[Node]:
 def timer_ppi(hw: HardwareMap, fdt: Optional[Fdt] = None) -> List[int]:
     """The PPIs the tree's ``arm,armv8-timer`` node names, in the order it lists them.
 
-    The kernel's ``gic_v3_irq.c`` has ``GIC_INTID_VTIMER 27`` compiled in, which is PPI 11.
-    This tree names PPIs 0 to 3 -- INTIDs 16 to 19 -- and 27 is not among them.  Reading
-    the node is what makes that a fact rather than a claim: the number the kernel uses has
-    to be one the tree offers.
+    The kernel's ``gic_v3_irq.c`` has ``GIC_INTID_VTIMER 27`` compiled in, which is PPI 11
+    -- and by the ARM standard PPI 11 *is* the EL1 virtual timer, so the constant is right
+    for a chip that follows the standard.  This tree names PPIs 0 to 3 -- INTIDs 16 to 19
+    -- in the binding's order of secure physical, non-secure physical, virtual, hypervisor,
+    which puts the EL1 virtual timer on PPI 3, INTID 19.  The 27 the kernel uses is not
+    among them.  Reading the node is what makes that a fact rather than a claim: the
+    number the kernel uses has to be one the tree offers.
     """
     if fdt is None:
         return list(hw.timer_ppi)
