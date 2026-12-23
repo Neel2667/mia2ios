@@ -1,1 +1,162 @@
 # mia2ios
+
+**A bring-up toolchain for running XNU — and so iOS — on the Xiaomi Mi A2
+(`jasmine_sprout`, Qualcomm SDM660).**
+
+Nothing here has been run on the phone. This repository builds and checks the *first
+link* of the boot chain — the shim that Qualcomm's bootloader would start — and it boots
+that shim for real, on a virtual machine whose memory map is the Mi A2's own.
+
+```
+$ ./mia vm
+mia2ios boot shim: jasmine_sprout (SDM660)
+  device tree   ok at 0000000084100000
+  payload       XNUP, 0000000000000408 bytes, first entry 'kernel'
+  gic iidr      000000000102043b
+  cntfrq_el0    0000000003b9aca0
+  handoff       tree, payload, gic, timer: all read
+```
+
+That is real AArch64 machine code, assembled from [`vm/shim.S`](vm/shim.S) and executed
+by a real CPU emulator — not a mock of the boot protocol.
+
+## What this is, and what it is not
+
+Since late 2026, **real iOS 16 does boot on Snapdragon Android phones**. Two open
+projects do it — [`dipa-studio/ios-sweet`](https://github.com/dipa-studio/ios-sweet)
+(Redmi Note 10 Pro) and
+[`oosexgang/hakios-xnu-kernel`](https://github.com/oosexgang/hakios-xnu-kernel)
+(POCO X5 Pro 5G, "HakiOS") — by building Apple's open-source XNU kernel for the phone's
+chip, spoofing an iPhone X's device tree, and running the unmodified iOS userland from an
+IPSW the user downloads. Booted with `fastboot boot`, so nothing is written to the phone.
+
+**The Mi A2 is not one of the phones that works.** It is a 2018 SDM660 phone, and four
+things about it are not the reference phone's: eMMC instead of UFS, an Adreno 512 instead
+of a 642L, RPM over glink instead of RPMh, and a Synaptics touch controller on I2C
+instead of a Goodix on SPI. A port exists
+([`zeroproj/hakios-jasmine_sprout`](https://github.com/zeroproj/hakios-jasmine_sprout))
+and is honest about it: all seventeen areas are `missing`, and nothing has run on the
+device.
+
+This repository is the tooling layer between that port's hardware facts and the kernel
+that has to be built from them. It does **not** build XNU (that needs theos and the
+iPhoneOS SDK) and it does **not** produce an iOS userland (that needs an IPSW from
+Apple). Those stay upstream.
+
+## The one thing worth reading first
+
+[`docs/RESEARCH.md`](docs/RESEARCH.md) — what exists, why this phone is harder, and a
+blunt verdict on whether it is worth doing. Short version: a *bring-up* is realistic; a
+*usable iOS* is not, because the 4 GB of RAM and the missing eMMC and GPU drivers leave
+nothing for apps.
+
+## Quick start
+
+```console
+$ pip install -r requirements.txt
+$ ./mia doctor          # what this host needs
+$ ./mia report          # what the phone is, read out of its own device tree
+$ ./mia vm              # boot the shim
+$ ./mia preflight       # check an image before it goes near the phone
+```
+
+Or `make all`, which runs all of it in order.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `mia doctor` | what this host needs, and what is missing |
+| `mia device` | what this device is, as far as the port knows |
+| `mia hwmap DTB` | read a device tree into a hardware map: every block, its address, its IRQ, where in the tree it came from |
+| `mia soc-args DTB` | the `soc_*` boot-arguments a device tree implies — the nine values the kernel reads |
+| `mia cmdline DTB` | the full kernel command line |
+| `mia dtb DTB` | dump the tree as `.dts`, look at one node, or rewrite it |
+| `mia report DTB` | the whole picture: hardware, boot-args, deltas against the reference phone, what the tree cannot tell you |
+| `mia payload` | build an XNUP payload (the container the loader reads) |
+| `mia bootimg` | build an Android boot image, header versions 0–4 |
+| `mia inspect FILE` | say what a blob is — boot image, payload, device tree, IMG3/IMG4, Mach-O, GPT — and what is in it |
+| `mia shim` | assemble `vm/shim.S` with Keystone, so no cross toolchain is needed |
+| `mia vm` | boot the shim in the bring-up VM |
+| `mia preflight` | thirty checks on an image before it is handed to `fastboot` |
+
+## Why a VM, when the upstream project already runs in QEMU?
+
+Because QEMU's `virt` machine is **not this phone**. Its GIC is at 0x08000000, its UART at
+0x09000000, its RAM at 0x40000000, and it has no secure-firmware block to stay out of. A
+port whose platform table names the reference phone's addresses boots fine there and
+fails on the device — where a failure costs a reboot into fastboot, and if the bootloader
+was touched, a brick.
+
+So [`tools/mia/vm/`](tools/mia/vm) models the Mi A2's memory map instead, and leaves the
+secure firmware's block (0x85600000–0x95000000, which holds the modem's and the aDSP's
+firmware) **deliberately unmapped**. A driver that writes there faults on the PC:
+
+```
+FAULT: WRITE to the secure firmware's memory at 0x85600000 -- this is the modem's and
+the aDSP's own block (0x85600000-0x95000000); the kernel must never touch it
+```
+
+On the phone the same write produces no error at all. It corrupts the modem.
+[`docs/VM.md`](docs/VM.md) states precisely what the VM can and cannot prove.
+
+## The two errors `mia preflight` reports today
+
+Both are real, both are upstream's to fix, and both are why this toolchain exists:
+
+1. **`PAYLOAD_BASE 0xf0000000 is inside this phone's RAM.`** The loader puts the payload
+   at 0xF0000000 and then claims the largest free block of RAM for the kernel. On the
+   reference phone (12 GiB) that address is far above the RAM. On this one it is the last
+   16 MiB of the RAM — inside the window the kernel is about to take.
+2. **`gic_redist must be 0x17b00000, not the reference phone's 0x17a60000.`** This chip's
+   redistributors start one megabyte higher. With the reference value the secondary cores
+   never come up.
+
+`docs/PORT-PLAN.md` has the rest: seven milestones, each with a check that can be run
+before the next one, and the gate at M5 is *`mia preflight` reports zero errors*.
+
+## Repository layout
+
+```
+mia                        the launcher; no install needed
+tools/mia/                 the toolchain
+  fdt.py                   flattened device tree: parse, inspect, rewrite
+  hwmap.py                 the probes that turn a tree into a hardware map and boot-args
+  preflight.py             the checks that stand between an image and the phone
+  bootimg.py  payload.py   Android boot images (v0-v4) and the XNUP container
+  img4.py  macho.py  gpt.py  Apple IMG3/IMG4, Mach-O arm64e, the phone's partition table
+  vm/                      the bring-up VM: Unicorn CPU, this phone's memory map
+  shim.py                  assembling vm/shim.S with Keystone
+vm/shim.S                  the boot shim, in AArch64 assembly
+device/jasmine_sprout/     this phone's profile: device.conf, soc.args, kernel config
+tests/                     53 tests, run against the phone's own device tree
+docs/                      research, hardware, boot chain, VM, port plan
+```
+
+## Tests
+
+```console
+$ make test
+Ran 53 tests in 0.27s
+OK
+```
+
+Two of them are load-bearing. `test_soc_args_match_the_reference_project` asserts that
+the nine `soc_*` values this tool derives from the tree equal the reference project's
+`soc.args` for this phone **exactly** — that equality is the only evidence anyone has that
+the reader is right without the phone in hand. `test_vm_faults_on_the_secure_firmware_memory`
+asserts that a shim writing where the modem lives faults.
+
+## Licence and provenance
+
+MIT for this repository's own code.
+
+`tests/fixtures/jasmine_sprout-vendor.dtb` is the Mi A2's device tree compiled from
+`MiCode/Xiaomi_Kernel_OpenSource` branch `jasmine-q-oss` (GPL-2.0), as published by
+`zeroproj/hakios-jasmine_sprout`. It is included as a test fixture because it is the
+phone's own description of itself; it contains no vendor firmware, and none is committed
+here. The vendor's firmware (`persist`, `modem`, `fsg`, `boot`, …) has to be pulled off
+your own phone and is git-ignored.
+
+No Apple software is included or downloaded by this repository. The iOS userland, if you
+build one, comes from an IPSW you obtain from Apple yourself, under Apple's licence.

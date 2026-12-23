@@ -1,0 +1,30 @@
+# The phone's own firmware is never committed: it is the vendor's, and it comes off
+# your own phone (see docs/PORT-PLAN.md, M6).
+fw-*/
+firmware/
+*.mbn
+*.mdt
+*.elf
+*.ipsw
+*.im4p
+*.img4
+kernelcache*
+
+# Build output
+out/
+build/
+*.o
+*.bin
+!vm/shim.S
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+
+# Editors
+.vscode/
+.idea/
+*.swp
