@@ -17,7 +17,7 @@ on a Unicorn CPU, against a memory map built from the Mi A2's own device tree.
 | the payload window | 0xf0000000 – 0xf1000000 | plain RAM; `PAYLOAD_BASE` |
 | GICD | 0x17a00000 | control and identity registers read-only, the rest zero |
 | GICR | 0x17b00000 | reads return zero |
-| BLSP1 UART2 | 0x0c170000 | a PL011-compatible character device: `DR` at +0, `HALT` at +4 |
+| BLSP1 UART2 | 0x0c170000 | an MSM UARTDM: `SR` +0x08, `CR` +0x10, `DMEN` +0x3C, `NCF_TX` +0x40, `TF` +0x70 (plus a VM-only `HALT` at +0x04) |
 | TLMM, I2C1, eMMC, MDSS, Adreno | per the tree | mapped, reads zero, writes recorded |
 
 The addresses are not QEMU's `virt` machine's. They are the Mi A2's, read out of
@@ -62,9 +62,18 @@ The addresses are not QEMU's `virt` machine's. They are the Mi A2's, read out of
   reads the register to prove it is *reachable*, not to calibrate anything.
 - **The GIC's identity value is a GIC-600's.** Real SDM660 silicon reports its own; the
   value here only proves the read path works.
-- **The console is a model.** The phone's real console is BLSP1 UART2, whose FIFO
-  register layout differs from PL011's. A shim written for the phone has to drive the
-  real block; `mia vm` would not catch a mistake there.
+- **The console is a model, but not a PL011.** The device tree describes BLSP1 UART2 as
+  `qcom,msm-uartdm-v1.4` at 0x0c170000, so the VM models an MSM UARTDM at mainline
+  Linux's register offsets (`SR` 0x08, `CR` 0x10, `DMEN` 0x3C, `NCF_TX` 0x40, `TF` 0x70),
+  taken from `drivers/tty/serial/msm_serial.c`. A character only appears on the console
+  after `DMEN` is **zero** (PIO/FIFO mode -- bit 0 of that register is
+  `UARTDM_DMEN_TX_DM_ENABLE`, so setting it would switch the transmitter to DMA),
+  `CR.TX_ENABLE` is set, `NCF_TX` counts it, and it is written to `TF`; a write at the
+  base address -- the old PL011 shortcut -- prints nothing and is reported. **What is still not modeled:** the baud rate, the TLMM pinmux, the core and
+  iface clocks, the RX path, the FIFO's real depth, and the interrupts. On the phone
+  those are the bootloader's job (XBL, then ABL through UEFI `QcomMsmSerialDxe`) and are
+  already done before the shim is entered, so the shim's `console_init` only re-asserts
+  the two registers its own driver depends on.
 
 ## Why not just use QEMU?
 

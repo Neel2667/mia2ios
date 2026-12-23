@@ -63,33 +63,142 @@ class Region:
 
 
 class Console:
-    """The console: a PL011-compatible character device at the phone's UART base.
+    """BLSP1 UART2, an MSM UARTDM in PIO mode, modeled at its real register offsets.
 
-    The phone's real console is BLSP1 UART2 at 0x0c170000, whose transmit FIFO register
-    sits at the base.  Writing a byte there puts it on the wire; this model puts it in a
-    buffer instead, which is what a bring-up log is.
+    The phone's console is not a PL011.  ``tests/fixtures/jasmine_sprout-vendor.dtb`` gives
+    it as ``/soc/serial@0c170000``, compatible ``qcom,msm-uartdm-v1.4``, a 4 KiB register
+    window at 0x0c170000 with SPI 108 -- a Qualcomm UARTDM.  Its transmit FIFO is at 0x70,
+    and it counts characters through NCF_TX before it moves one out.
+
+    So this model implements the registers the shim actually touches, at the offsets mainline
+    Linux uses in drivers/tty/serial/msm_serial.c (torvalds/linux master, sha
+    bfa44b01c3e9795b9d2da2e6bf8d4cb33ed4ae84):
+
+    =========  ============  =========================================================
+    offset     register      behaviour in this model
+    =========  ============  =========================================================
+    0x08       MSM_UART_SR   read-only status: TX_READY and TX_EMPTY are always set
+    0x10       MSM_UART_CR   control; TX_ENABLE (BIT 2) is latched
+    0x3C       UARTDM_DMEN   DMA enables; must be 0 for the PIO path this driver uses
+    0x40       UARTDM_NCF_TX the number of characters about to be written
+    0x70       UARTDM_TF     each write emits its low byte, if the mode allows it
+    0x0C170004 (VM only)     writing here stops the machine, as it always did
+    =========  ============  =========================================================
+
+    Writing to 0x0c170000 itself is *not* a character: that offset is MSM_UART_MR1, a mode
+    register.  A PL011-style driver writing there gets silence, which is the point of this
+    model -- the old shortcut made the wrong driver look right.
+
+    **UARTDM_DMEN is a set of DMA enables, not a "DM mode" flag.**  Bit 0 is
+    ``UARTDM_DMEN_TX_DM_ENABLE`` and bit 2 is ``UARTDM_DMEN_TX_BAM_ENABLE``.  Mainline's own
+    early console for this compatible string writes 0 to it
+    (``msm_serial_early_console_setup_dm()``: "Disable DM / single-character modes"), and
+    so does ``msm_reset()`` before it resets the transmitter.  This driver polls the FIFO
+    itself, so it needs PIO mode: a model that accepted ``DMEN = 1`` would have let the
+    shim turn on TX DMA and reconfigure a live ABL/UEFI console out from under the
+    bootloader.
+
+    Not modeled, and said so rather than silently faked: the baud rate, the TLMM pinmux, the
+    core and iface clocks, the RX path, the FIFO's real depth, and the interrupts.  On the
+    phone those are the bootloader's job (XBL, then ABL through UEFI QcomMsmSerialDxe) and
+    they are already done before the shim is entered.
     """
 
-    DR = 0x0C170000
+    BASE = 0x0C170000
     HALT = 0x0C170004
+
+    SR = 0x0008
+    CR = 0x0010
+    DMEN = 0x003C
+    NCF_TX = 0x0040
+    TF = 0x0070
+
+    SR_TXRDY = 0x0004          # MSM_UART_SR_TX_READY  = BIT(2)
+    SR_TXEMT = 0x0008          # MSM_UART_SR_TX_EMPTY  = BIT(3)
+    CR_TX_EN = 0x0004          # MSM_UART_CR_TX_ENABLE = BIT(2)
+
+    # UARTDM_DMEN's bits: all of them are DMA enables.
+    DMEN_TX_DMA = 0x0001       # UARTDM_DMEN_TX_DM_ENABLE = BIT(0)
+    DMEN_RX_DMA = 0x0002       # UARTDM_DMEN_RX_DM_ENABLE = BIT(1)
+    DMEN_TX_BAM = 0x0004       # UARTDM_DMEN_TX_BAM_ENABLE = BIT(2)
+    DMEN_RX_BAM = 0x0008       # UARTDM_DMEN_RX_BAM_ENABLE = BIT(3)
+    DMA_BITS = DMEN_TX_DMA | DMEN_RX_DMA | DMEN_TX_BAM | DMEN_RX_BAM
 
     def __init__(self) -> None:
         self.chars: List[str] = []
         self.writes = 0
         self.halted = False
+        self.cr = 0
+        self.dmen = 0
+        self.ncf_tx = 0
+        # A write to a register this model does not implement, or a write the hardware
+        # would not have accepted, is recorded instead of swallowed: a driver that pokes
+        # the wrong offset has to be visible in the log, not quietly ignored.
+        self.unknown_writes: List[str] = []
+
+    def read(self, address: int, size: int) -> Optional[int]:
+        off = address - self.BASE
+        if off < 0 or off > 0xFFC:
+            return None
+        if off == self.SR:
+            # Always ready and always empty: there is no real FIFO to fill, so the shim's
+            # polling loops terminate on their first iteration instead of spinning forever.
+            return self.SR_TXRDY | self.SR_TXEMT
+        if off == self.CR:
+            return self.cr
+        if off == self.DMEN:
+            return self.dmen
+        if off == self.NCF_TX:
+            return self.ncf_tx
+        return None
 
     def write(self, address: int, value: int) -> None:
         if address == self.HALT:
             self.halted = True
             return
-        if address == self.DR:
+        off = address - self.BASE
+        if off == self.DMEN:
+            self.dmen = value & 0xFFFFFFFF
+            return
+        if off == self.CR:
+            self.cr = value
+            return
+        if off == self.NCF_TX:
+            self.ncf_tx = value & 0xFFFFFFFF
+            return
+        if off == self.TF:
+            if not (self.cr & self.CR_TX_EN):
+                self.unknown_writes.append(
+                    "UARTDM_TF written with the transmitter disabled (MSM_UART_CR=%#x)"
+                    % self.cr)
+                return
+            if self.dmen & self.DMA_BITS:
+                self.unknown_writes.append(
+                    "UARTDM_TF written with UARTDM_DMEN=%#x: bit 0 is "
+                    "UARTDM_DMEN_TX_DM_ENABLE, so this is the TX DMA path, not PIO. "
+                    "putc() polls the FIFO, so DM mode has to be off" % self.dmen)
+                return
+            if self.ncf_tx == 0:
+                self.unknown_writes.append(
+                    "UARTDM_TF written without UARTDM_NCF_TX -- the hardware would not "
+                    "have moved this character")
+                return
+            self.ncf_tx -= 1
             char = value & 0xFF
             self.chars.append(chr(char) if 32 <= char < 127 or char in (10, 13, 9) else ".")
             self.writes += 1
+            return
+        self.unknown_writes.append("write to %#x (offset %#x), not a modeled UARTDM register"
+                                   % (address, off))
 
     @property
     def text(self) -> str:
         return "".join(self.chars)
+
+    @property
+    def transmitting(self) -> bool:
+        """True when a character written to TF would actually leave the chip."""
+        return (bool(self.cr & self.CR_TX_EN) and not (self.dmen & self.DMA_BITS))
 
 
 class Gic:
@@ -231,12 +340,10 @@ class Machine:
 
     # ---------------------------------------------------------------- hooks
     def _on_write(self, uc, access, address, size, value, user_data) -> None:
-        if address == Console.HALT:
+        if Console.BASE <= address <= Console.BASE + 0xFFC:
             self.console.write(address, value)
-            uc.emu_stop()
-            return
-        if address == Console.DR:
-            self.console.write(address, value)
+            if self.console.halted:
+                uc.emu_stop()
             return
         # Any other MMIO write is recorded, not acted on: the shim does not drive
         # hardware, and silently pretending it did would hide a real driver bug.
@@ -246,7 +353,9 @@ class Machine:
                 return
 
     def _on_read(self, uc, access, address, size, value, user_data) -> None:
-        result = self.gic.read(address, size)
+        result = self.console.read(address, size)
+        if result is None:
+            result = self.gic.read(address, size)
         if result is not None:
             uc.mem_write(address, result.to_bytes(4, "little"))
 
@@ -322,12 +431,13 @@ class Machine:
         # a shim that bails out on a bad magic also halts, and calling that a success
         # would be exactly the kind of comfortable lie a bring-up cannot afford.
         reached_handoff = "handoff" in self.console.text
+        faults = list(self.faults) + list(self.console.unknown_writes)
         return MachineResult(
-            ok=not self.faults and self.console.halted and reached_handoff,
+            ok=not faults and self.console.halted and reached_handoff,
             console=self.console.text,
             instructions=self.instructions,
             reached_handoff=reached_handoff,
-            faults=list(self.faults),
+            faults=faults,
             regions=list(self.regions),
             unmapped=list(self.unmapped),
             notes=list(self.notes),

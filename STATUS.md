@@ -60,9 +60,18 @@ here. None of them is a patch to existing code.
 because there is no loader binary for this board. On real silicon it also differs from
 the VM in these ways, which the code comments and `docs/VM.md` state:
 
-* The console is **BLSP1 UART2** at `0x0c170000`, whose TX FIFO has to be polled. The VM
-  models it as a PL011-compatible character device that accepts a byte on every write, so
-  the shim's `str w0, [x1]` works there and would need a FIFO check on the phone.
+* The console is **BLSP1 UART2** at `0x0c170000`, which the tree calls
+  `qcom,msm-uartdm-v1.4` — an MSM **UARTDM**, not a PL011. The VM now models it at
+  mainline Linux's offsets (`SR` 0x08, `CR` 0x10, `DMEN` 0x3C, `NCF_TX` 0x40, `TF` 0x70,
+  from `drivers/tty/serial/msm_serial.c`), and the shim drives it the way a real driver
+  does: poll `SR.TX_READY`, count the character in `NCF_TX`, write `TF`, then wait for
+  `SR.TX_EMPTY`. A write at the base address — the old PL011 shortcut — prints nothing
+  and is reported. **Not modeled:** the baud rate, the TLMM pinmux, the core/iface
+  clocks, RX, the FIFO depth and the interrupts; on the phone XBL then ABL (through UEFI
+  `QcomMsmSerialDxe`) set all of those before jumping to the shim, and `console_init`
+  only re-asserts what its own driver needs: `UARTDM_DMEN = 0` (PIO mode -- bit 0 is
+  `UARTDM_DMEN_TX_DM_ENABLE`, so writing 1 would turn on TX *DMA*), then
+  `CMD_RESET_RX`, `CMD_RESET_TX` and `TX_ENABLE`, in mainline's order.
 * The VM models only the GIC's read-only identification registers. A real GICv3 needs its
   distributor and redistributors configured before an interrupt can be taken.
 * The VM's `cntfrq_el0` is Unicorn's 62.5 MHz, not the phone's 19.2 MHz.

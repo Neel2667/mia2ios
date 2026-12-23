@@ -24,18 +24,23 @@
 // console UART is BLSP1 UART2 at 0x0c170000 and the GIC distributor is at 0x17a00000,
 // one megabyte below the reference phone's redistributors.
 //
-// The VM models the console as a PL011-compatible character device at that same base
-// and models the GIC's read-only identification registers.  What the shim proves is the
-// contract: the tree parses, the payload parses, the interrupt controller is where the
-// platform table says, and the timer runs.  It does not prove the phone boots -- see
-// docs/VM.md for exactly what the VM can and cannot tell you.
+// The VM models the console as the MSM UARTDM the tree actually describes, at mainline
+// Linux's register offsets, and models the GIC's read-only identification registers.
+// What the shim proves is the contract: the tree parses, the payload parses, the
+// interrupt controller is where the platform table says, and the timer runs.  It does
+// not prove the phone boots -- see docs/VM.md for exactly what the VM can and cannot
+// tell you.
 //
 // WHAT DIFFERS ON REAL SILICON, and has to be written before this runs on the phone:
 //
-//   * The console is BLSP1 UART2, not a PL011.  Its TX FIFO has to be polled before
-//     every byte -- `str w0, [x1]` works in the VM, which accepts a byte on every write,
-//     and would drop or stall on the phone.  putc() is the only routine that has to
-//     change; everything else is address arithmetic.
+//   * The console is BLSP1 UART2, an MSM UARTDM, and its TX FIFO is at 0x70 rather than
+//     at the base: a character only leaves the chip after SR.TX_READY is seen, NCF_TX
+//     counts it, TF takes it, and SR.TX_EMPTY confirms it has gone.  putc() does exactly
+//     that sequence, so it is the same code the VM runs and the same code a real
+//     msm_serial driver issues.  The baud rate, the TLMM pinmux and the core/iface
+//     clocks are NOT set here -- the bootloader (XBL, then ABL through UEFI
+//     QcomMsmSerialDxe) has already done that before jumping to this image, and this
+//     shim runs in EL1 with those clocks and pads live.
 //   * The GIC's distributor and redistributors have to be configured before an
 //     interrupt can be taken.  The VM models only the read-only identification
 //     registers, so this file reads them and proves the address, and proves nothing
@@ -53,8 +58,43 @@
 // loader already told its address can run, which is what a boot image must not depend on.
 // `mia preflight` checks the header and refuses an image without it.
 
-        .equ UART_DR,    0x0C170000      // console: BLSP1 UART2 (modeled PL011-compatible)
-        .equ UART_HALT,  0x0C170004      // writing here stops the VM
+        // ---- the console: BLSP1 UART2, qcom,msm-uartdm-v1.4 ----------------
+        // Read from tests/fixtures/jasmine_sprout-vendor.dtb, node /soc/serial@0c170000:
+        //   reg           = <0x0c170000 0x1000>  (the 4 KiB register window)
+        //   interrupts    = <0 0x6c 0>           (SPI 108)
+        //   clocks        = <... 0x2d ... 0x23>, clock-names = "core", "iface"
+        //   pinctrl-names = "default"; status = "ok"
+        // This is an MSM UARTDM, not a PL011: the transmit FIFO is at 0x70 rather than at
+        // the base, and it counts characters through NCF_TX.  The offsets below are
+        // mainline Linux's, from drivers/tty/serial/msm_serial.c (torvalds/linux master,
+        // sha bfa44b01c3e9795b9d2da2e6bf8d4cb33ed4ae84):
+        //   UARTDM_TF 0x0070  UARTDM_NCF_TX 0x40  UARTDM_DMEN 0x3C  UARTDM_RXFS 0x50
+        //   MSM_UART_SR 0x0008  MSM_UART_CR 0x0010  MSM_UART_TF 0x000C (non-DM FIFO)
+        // and the status bits MSM_UART_SR_TX_READY = BIT(2), TX_EMPTY = BIT(3).
+        // UARTDM_DMEN's bits are DMA enables, not a "DM mode" flag: BIT(0) is
+        // UARTDM_DMEN_TX_DM_ENABLE and BIT(2) is UARTDM_DMEN_TX_BAM_ENABLE.  Writing 0
+        // is the PIO/FIFO path this driver uses; see console_init below.
+        //
+        // What this shim does NOT do, and why: it does not set the baud rate, does not
+        // program the TLMM pinmux, and does not enable the core/iface clocks.  On the phone
+        // the bootloader (XBL then ABL, through UEFI QcomMsmSerialDxe) has already done all
+        // three before it jumps here, and this shim runs in EL1 with those clocks and that
+        // pad configuration live.  Reprogramming them from the shim would fight the
+        // bootloader and, on real hardware, would need the GCC and TLMM drivers this tree
+        // does not have.  The VM models the UART's registers, not the clocks -- docs/VM.md.
+        .equ UART_BASE,   0x0C170000      // BLSP1 UART2, from the device tree
+        .equ UART_SR,     0x0008          // MSM_UART_SR: status
+        .equ UART_CR,     0x0010          // MSM_UART_CR: control
+        .equ UART_DMEN,   0x003C          // UARTDM_DMEN: DMA-mode enables (all 0 = PIO)
+        .equ UART_NCF_TX, 0x0040          // UARTDM_NCF_TX: characters to transmit
+        .equ UART_TF,     0x0070          // UARTDM_TF: transmit FIFO (not 0x0C)
+        .equ SR_TXRDY,    0x0004          // MSM_UART_SR_TX_READY = BIT(2)
+        .equ SR_TXEMT,    0x0008          // MSM_UART_SR_TX_EMPTY = BIT(3)
+        .equ CR_TX_EN,    0x0004          // MSM_UART_CR_TX_ENABLE = BIT(2)
+        .equ CR_RESET_RX, 0x0010          // MSM_UART_CR_CMD_RESET_RX = (1 << 4)
+        .equ CR_RESET_TX, 0x0020          // MSM_UART_CR_CMD_RESET_TX = (2 << 4)
+        .equ DMEN_TX_DMA, 0x0001          // UARTDM_DMEN_TX_DM_ENABLE = BIT(0): DMA, not PIO
+        .equ UART_HALT,   0x0C170004      // VM-only: writing here stops the machine
         .equ GICD_IIDR,  0x17A00004      // GICv3 distributor implementer/identity
         .equ FDT_MAGIC,  0xD00DFEED
         .equ XNUP_MAGIC, 0x50554E58
@@ -85,6 +125,8 @@ _image_base:
 _start:
         mov  x19, x0                      // x19 = device tree
         mov  x20, x1                      // x20 = payload
+
+        bl   console_init
 
         adrp x0, msg_banner
         add  x0, x0, :lo12:msg_banner
@@ -185,13 +227,69 @@ halt:
         b    halt
 
 // ---------------------------------------------------------------------------
-// putc -- write w0 to the console
+// console_init -- put the UART into the mode this driver expects
+//
+// This is mainline's own early-console setup for qcom,msm-uartdm, in the same order
+// (msm_serial_early_console_setup_dm() in drivers/tty/serial/msm_serial.c):
+//
+//	msm_write(port, 0, UARTDM_DMEN);                    /* Disable DM / single-char */
+//	msm_write(port, MSM_UART_CR_CMD_RESET_RX, MSM_UART_CR);
+//	msm_write(port, MSM_UART_CR_CMD_RESET_TX, MSM_UART_CR);
+//	msm_write(port, MSM_UART_CR_TX_ENABLE, MSM_UART_CR);
+//
+// Writing 0 to UARTDM_DMEN is the important part.  Bit 0 of that register is
+// UARTDM_DMEN_TX_DM_ENABLE: setting it turns on TX *DMA*, which is not what this driver
+// uses.  putc() below is the PIO path -- it polls the FIFO and writes UARTDM_TF itself --
+// so DM mode has to be OFF.  Enabling it here would reconfigure a live ABL/UEFI console
+// out from under the bootloader, which is exactly the kind of change that costs a
+// bring-up day on real silicon.
+//
+// Only these registers are touched.  All of them are already programmed by the time the
+// bootloader jumps here on real hardware (see the note above); writing them again is
+// idempotent and makes the shim self-contained when it is entered without a full
+// bootloader, which is the case the VM exercises.
+console_init:
+        stp  x29, x30, [sp, #-16]!
+        mov  x29, sp
+        movz x0, #0x0000
+        movk x0, #0x0C17, lsl #16         // x0 = UART_BASE
+        mov  w1, #0
+        str  w1, [x0, #UART_DMEN]         // UARTDM_DMEN = 0: PIO/FIFO mode, DMA off
+        mov  w1, #CR_RESET_RX
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = CMD_RESET_RX (1 << 4)
+        mov  w1, #CR_RESET_TX
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = CMD_RESET_TX (2 << 4)
+        mov  w1, #CR_TX_EN
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = TX_ENABLE (BIT 2)
+        ldp  x29, x30, [sp], #16
+        ret
+
+// putc -- write w0 to the console, the MSM UARTDM way
+//
+// The order is mainline's (msm_poll_put_char() and msm_handle_tx_pio() in
+// drivers/tty/serial/msm_serial.c):
+//   1. wait for MSM_UART_SR.TX_READY,
+//   2. write the character count to UARTDM_NCF_TX,
+//   3. write the character to UARTDM_TF,
+//   4. wait for MSM_UART_SR.TX_EMPTY, so the byte has left the shift register.
+// A byte written at the base address instead is not a character at all -- at 0x0c170000
+// that offset is MSM_UART_MR1, a mode register -- which is the bug this shim used to have.
 putc:
         stp  x29, x30, [sp, #-16]!
         mov  x29, sp
         movz x1, #0x0000
-        movk x1, #0x0C17, lsl #16         // x1 = UART_DR
-        str  w0, [x1]
+        movk x1, #0x0C17, lsl #16         // x1 = UART_BASE
+putc_wait_ready:
+        ldr  w2, [x1, #UART_SR]           // MSM_UART_SR (0x08)
+        tst  w2, #SR_TXRDY                // TX_READY = BIT(2)
+        b.eq putc_wait_ready
+        mov  w2, #1
+        str  w2, [x1, #UART_NCF_TX]       // UARTDM_NCF_TX (0x40): one character follows
+        str  w0, [x1, #UART_TF]           // UARTDM_TF (0x70): the character
+putc_wait_empty:
+        ldr  w2, [x1, #UART_SR]
+        tst  w2, #SR_TXEMT                // TX_EMPTY = BIT(3): it has left the FIFO
+        b.eq putc_wait_empty
         ldp  x29, x30, [sp], #16
         ret
 
