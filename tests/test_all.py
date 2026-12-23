@@ -1839,6 +1839,75 @@ class BoardPackageTest(unittest.TestCase):
         # No driver has been seen to work on this board, so none may be listed.
         self.assertIn("features = <>;", self.board)
 
+    # ---- what upstream's tools/boards.py requires ------------------------------
+    # These pin the two rules that real `tools/boards.py gen` enforces, so the package
+    # cannot drift back into failing upstream's own validation.  Both were found by
+    # running the actual upstream tool (oosexgang/hakios-xnu-kernel @ af2c289) on this
+    # package, which reported exactly:
+    #     board.dts: a board is named in lower-case letters, digits and dashes
+    #     soc.dtsi ipc { }: "aoss" is missing / "ipcc" is missing / "smem-lock" is missing
+
+    #: upstream's NAME = re.compile(r'^[a-z0-9][a-z0-9-]*$')
+    UPSTREAM_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+    def test_the_board_name_matches_upstreams_rule(self):
+        match = re.search(r'^\s*name\s*=\s*"([^"]+)";', self.board, re.M)
+        self.assertIsNotNone(match, self.board)
+        name = match.group(1)
+        self.assertRegex(name, self.UPSTREAM_NAME,
+                         "upstream rejects a board name it cannot match: %r" % name)
+        self.assertNotIn("_", name,
+                         "the device codename jasmine_sprout has an underscore, which "
+                         "upstream's rule does not allow")
+
+    def test_the_board_name_is_the_one_the_package_is_written_to(self):
+        """upstream requires data['name'] == path.parent.name, and says which is wrong.
+
+        So the name and the output directory have to agree, or `boards.py gen` reports
+        "the directory is ..." and refuses the package.
+        """
+        match = re.search(r'^\s*name\s*=\s*"([^"]+)";', self.board, re.M)
+        self.assertEqual(match.group(1), "jasmine-sprout")
+        # and the Makefile has to write it there, or the two disagree on the next build
+        with open(os.path.join(REPO, "Makefile"), encoding="utf-8") as fh:
+            makefile = fh.read()
+        self.assertIn("$(OUT)/jasmine-sprout/soc.dtsi", makefile)
+        self.assertNotIn("$(OUT)/jasmine_sprout", makefile)
+
+    def test_no_partial_ipc_section_is_emitted(self):
+        """An absent section is never checked; a partial one is reported as missing keys.
+
+        upstream's schema is
+            'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True),
+                    'smem_size': (int, True), 'smem_lock': (int, True)}
+        where the second element means "required", and check_file() calls check_table()
+        for every section that is present.  SDM660 has none of aoss, ipcc or smem-lock --
+        its IPC to the modem is the glink SMEM transport -- so emitting smem alone would
+        fail upstream's validation with three "is missing" errors.
+        """
+        self.assertNotIn("\tipc {", self.soc,
+                         "a partial ipc { } fails upstream's check; omit the section")
+
+    def test_the_ipc_section_is_commented_out_with_the_reason(self):
+        # It has to be visible to a reader, not silently absent.
+        self.assertIn("ipc { } section is OMITTED", self.soc)
+
+    def test_the_smem_value_is_still_recorded(self):
+        """Omitting the section must not lose the address: it is a real value.
+
+        It goes into the package's README through the NO_UPSTREAM_KEY mechanism, which
+        exists for exactly this -- values the tree states that the package has no key for.
+        """
+        with open(os.path.join(self.tmp, "README.md"), encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertIn("`smem`", readme)
+        self.assertIn("`ipc { }`", readme)
+        self.assertIn("%#x" % self.hw.address("smem"), readme)
+
+    def test_the_package_still_passes_this_repos_own_board_check(self):
+        report = preflight_mod.check_board_package(self.soc, self.hw)
+        self.assertTrue(report.ok, [f.message for f in report.errors])
+
 
 # --------------------------------------------------------------------------
 class LoaderPatchTest(unittest.TestCase):

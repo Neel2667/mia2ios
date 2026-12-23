@@ -34,14 +34,15 @@ HEADER = """// {path}
 // (tests/fixtures/jasmine_sprout-vendor.dtb, compiled from
 // MiCode/Xiaomi_Kernel_OpenSource branch jasmine-q-oss).  Regenerate with:
 //
-//     ./mia boardpkg --out arch/arm64/boot/dts/jasmine_sprout/
+//     ./mia boardpkg --out arch/arm64/boot/dts/jasmine-sprout/
 //
 // Every value below was read out of that tree or taken from the reference notes in
 // docs/HARDWARE.md, and each says which.  Sections the tree does not state are left
 // commented out rather than guessed: a package that invents a clock offset fails on the
 // device, and one that says "not known yet" fails on the PC.
 //
-// NOTHING IN THIS PACKAGE HAS BEEN RUN ON THE PHONE.
+// The KERNEL built from this package has not been run on the phone.  What has run on
+// the device is the boot shim, and only that -- see STATUS.md.
 """
 
 
@@ -149,14 +150,36 @@ def soc_dtsi(hw: HardwareMap, fdt: Fdt) -> str:
     lines.append("")
 
     # -- the shared memory and the modem's IPC ---------------------------------------
-    smem = hw.get("smem")
-    lines.append("\t// The shared memory. This chip's IPC to the modem is the glink SMEM")
-    lines.append("\t// transport, not the IPCC: there is no aoss, no ipcc and no command DB")
-    lines.append("\t// on SDM660, so those keys are left out rather than set to zero.")
-    lines.append("\tipc {")
-    lines.append("\t\tsmem = <%s>;" % _hex(smem.address if smem else 0x86000000))
-    lines.append("\t\tsmem-size = <%s>;" % _hex(smem.size if smem else 0x200000))
-    lines.append("\t};")
+    # The ipc { } section is OMITTED, and that is the point rather than an oversight.
+    # Upstream's schema is
+    #     'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True),
+    #             'smem_size': (int, True), 'smem_lock': (int, True)}
+    # where the second element is "required", and check_file() calls check_table() for
+    # every section that is PRESENT.  So a partial ipc { } -- smem and smem-size alone,
+    # which is all this chip has -- is reported as three missing keys by `boards.py gen`:
+    #     "aoss" is missing / "ipcc" is missing / "smem-lock" is missing
+    # An ABSENT section is never checked, so omitting it is what makes the package pass.
+    #
+    # Setting those three to zero would be worse than omitting them: the kernel would
+    # read a plausible address that is not the chip's, and the failure would be on the
+    # device rather than on the PC.  SDM660's IPC to the modem is the glink SMEM
+    # transport; there is no AOSS mailbox, no IPCC and no SMEM lock, so there is nothing
+    # to put there.  The smem address itself is a real value a driver will need, so it is
+    # recorded in NO_UPSTREAM_KEY and written into this package's README instead.
+    #
+    # Nothing is lost by the omission: `ipc` is only required by the features that need
+    # it (`adsp`, `wifi-wcn6750`), and this board's `features` list is empty.
+    #
+    # The reason is written into the file, because an absent section that nobody explains
+    # looks like an oversight rather than a decision.
+    lines.append("\t// The ipc { } section is OMITTED on purpose, not forgotten.")
+    lines.append("\t// Upstream's schema requires aoss, ipcc, smem, smem-size and smem-lock")
+    lines.append("\t// together, and `tools/boards.py check` reports every one that is")
+    lines.append("\t// missing.  This chip has none of aoss, ipcc or smem-lock: its IPC to")
+    lines.append("\t// the modem is the glink SMEM transport.  A partial section would fail")
+    lines.append("\t// upstream's validation, and setting the three to zero would be worse")
+    lines.append("\t// -- the kernel would read a plausible address that is not the")
+    lines.append("\t// chip's.  The smem address itself is recorded in the README.")
     lines.append("")
 
     # -- the GPU's SMMU ---------------------------------------------------------------
@@ -222,7 +245,13 @@ def soc_dtsi(hw: HardwareMap, fdt: Fdt) -> str:
 
 def board_dts(hw: HardwareMap) -> str:
     lines: List[str] = [HEADER.format(path="board.dts"), "/dts-v1/;", "", "/ {"]
-    lines.append('\tname = "jasmine_sprout";')
+    # The board's name, and it has to be the directory's name too: upstream's
+    # tools/boards.py checks `data['name'] == path.parent.name` and rejects the package
+    # with "the directory is ..." if they differ.  It also matches the name against
+    # ^[a-z0-9][a-z0-9-]*$ -- lower-case letters, digits and dashes -- so the device
+    # codename's underscore has to become a dash here.  Upstream's own boards are
+    # `qemu-virt` and `redmi-note-10-je`, both dashes, which is what settled it.
+    lines.append('\tname = "jasmine-sprout";')
     lines.append('\tdescription = "Xiaomi Mi A2";')
     lines.append('\tsoc = "sdm660";')
     lines.append("")
@@ -279,6 +308,10 @@ NO_UPSTREAM_KEY = (
      "one block here, where the driver reads two", False),
     ("blsp1_uart2", "uart", "platform",
      "BLSP1 UART2; the loader's console comes from UEFI, not from this", False),
+    ("smem", "smem", "ipc",
+     "the glink SMEM transport's shared memory. The whole `ipc { }` section is omitted "
+     "because upstream requires aoss, ipcc and smem-lock alongside smem, and this chip "
+     "has none of the three", False),
     ("timer_intid", None, "kernel",
      "the EL1 virtual timer's INTID; not a loader field", True),
 )
@@ -287,15 +320,17 @@ NO_UPSTREAM_KEY = (
 def readme(hw: HardwareMap) -> str:
     regions = secure_regions(hw)
     lines = [
-        "# Xiaomi Mi A2 (`jasmine_sprout`)",
+        "# Xiaomi Mi A2 (`jasmine-sprout`)",
         "",
         "| | |",
         "| --- | --- |",
         "| Device | Xiaomi Mi A2 |",
         "| SoC | Qualcomm Snapdragon 660 (SDM660); `soc.dtsi` |",
         "| Maintainer | nobody yet |",
-        "| State | **Nothing has been run on the phone.** The kernel builds with this "
-        "package's configuration and runs in QEMU; the device has not been touched. |",
+        "| State | **The kernel has not been run on the phone.** This package's "
+        "configuration builds it and it runs in QEMU. What has run on the device is the "
+        "boot *shim* (a bright green bar, via `fastboot boot`, nothing flashed) -- see "
+        "`STATUS.md`. |",
         "",
         "## State",
         "",

@@ -427,8 +427,10 @@ def cmd_boardpkg(args) -> int:
         print("%s: %d bytes" % (path, os.path.getsize(path)))
     if not args.quiet:
         print()
-        print("drop these into arch/arm64/boot/dts/jasmine_sprout/ of the common kernel")
-        print("repository, then:  make jasmine_sprout_defconfig && make kernel")
+        print("drop these into arch/arm64/boot/dts/jasmine-sprout/ of the common kernel")
+        print("repository, then run its own `tools/boards.py check` to validate the")
+        print("package, and build the kernel with whichever defconfig that tree")
+        print("provides for it.")
         print()
         print("the package is derived, not transcribed: every address came out of the")
         print("tree.  Sections the tree does not state are left commented out rather")
