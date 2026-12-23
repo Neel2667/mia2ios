@@ -30,14 +30,56 @@
 // platform table says, and the timer runs.  It does not prove the phone boots -- see
 // docs/VM.md for exactly what the VM can and cannot tell you.
 //
+// WHAT DIFFERS ON REAL SILICON, and has to be written before this runs on the phone:
+//
+//   * The console is BLSP1 UART2, not a PL011.  Its TX FIFO has to be polled before
+//     every byte -- `str w0, [x1]` works in the VM, which accepts a byte on every write,
+//     and would drop or stall on the phone.  putc() is the only routine that has to
+//     change; everything else is address arithmetic.
+//   * The GIC's distributor and redistributors have to be configured before an
+//     interrupt can be taken.  The VM models only the read-only identification
+//     registers, so this file reads them and proves the address, and proves nothing
+//     about delivering an interrupt.
+//   * cntfrq_el0 is Unicorn's 62.5 MHz, not the phone's 19.2 MHz.  The shim only prints
+//     it, so the difference does not matter here -- but a driver that divides by it
+//     would be wrong by 3.25x on the phone.
+//
 // Assembled with Keystone (no cross toolchain needed):
 //     tools/mia/shim.py --src vm/shim.S --out out/bootshim.bin
+//
+// The image starts with an arm64 Linux Image header, so that `fastboot boot` and any
+// Linux-image-aware loader can find the entry point: text_offset at 0x08, image_size at
+// 0x10 and the "ARMd" magic at 0x38.  Without it this is a flat binary that only a
+// loader already told its address can run, which is what a boot image must not depend on.
+// `mia preflight` checks the header and refuses an image without it.
 
         .equ UART_DR,    0x0C170000      // console: BLSP1 UART2 (modeled PL011-compatible)
         .equ UART_HALT,  0x0C170004      // writing here stops the VM
         .equ GICD_IIDR,  0x17A00004      // GICv3 distributor implementer/identity
         .equ FDT_MAGIC,  0xD00DFEED
         .equ XNUP_MAGIC, 0x50554E58
+
+// ---------------------------------------------------------------------------
+// The arm64 Linux Image header: 64 bytes, then the code at text_offset 0x40.
+//
+//   Documentation/arm64/booting.rst.  code0 is a branch over the header, so an image
+//   entered at its base runs; text_offset and image_size say where the code is and how
+//   much of the image a loader has to move.  `mia bootimg` reads text_offset to place
+//   the kernel, and `mia vm` starts at SHIM_BASE + text_offset, which is what a real
+//   bootloader does with it.
+//
+        .balign 64
+        .globl _image_base
+_image_base:
+        .long  0x14000010                // 0x00  code0: b .+0x40, over the header
+        .long  0                         // 0x04  code1, reserved
+        .quad  0x40                      // 0x08  text_offset: the code starts here
+        .quad  @@image_size@@             // 0x10  image_size: the whole image
+        .quad  0                         // 0x18  flags
+        .long  0, 0, 0, 0, 0, 0          // 0x20..0x37  reserved (24 bytes)
+        .long  0x644D5241                // 0x38  magic, "ARMd" little-endian
+        .long  0                         // 0x3C  res8
+        .balign 64
 
         .globl _start
 _start:

@@ -248,7 +248,8 @@ def cmd_vm(args) -> int:
     if args.memory_map:
         print(machine.memory_map())
         print()
-    result = machine.run()
+    entry = machine.entry(shim)
+    result = machine.run(entry=entry)
     print(result.console, end="")
     print()
     if result.faults:
@@ -280,10 +281,27 @@ def cmd_preflight(args) -> int:
     if args.boardpkg:
         with open(args.boardpkg, "r", encoding="utf-8") as fh:
             board_package = fh.read()
+    loader_source = None
+    if args.loader:
+        with open(args.loader, "r", encoding="utf-8") as fh:
+            loader_source = fh.read()
+    patch_text = None
+    if args.patch:
+        with open(args.patch, "r", encoding="utf-8") as fh:
+            patch_text = fh.read()
+    pristine = {}
+    if loader_source is not None:
+        # The path the patch names, so a patch touching window.c is checked against it.
+        for name in preflight_mod.parse_patch(patch_text or ""):
+            if name.endswith("window.c"):
+                pristine[name] = loader_source
     report = preflight_mod.preflight(hw, payload=payload, image=image, shim=shim,
                                      partition_size=partition_size,
                                      extra_cmdline=args.extra or None,
-                                     board_package=board_package)
+                                     board_package=board_package,
+                                     loader_source=loader_source,
+                                     patch_text=patch_text,
+                                     patch_files=pristine)
     print(report.render())
     return 0 if report.ok else 1
 
@@ -450,6 +468,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--bootimg")
     p.add_argument("--shim")
     p.add_argument("--boardpkg", help="a generated soc.dtsi to verify against the tree")
+    p.add_argument("--loader", help="upstream's window.c, to verify the payload carve-out")
+    p.add_argument("--patch", help="a loader patch, verified against --loader if given")
     p.add_argument("--partition-size", help="the size of the boot partition, e.g. 0x4000000")
     p.add_argument("--extra", nargs="*")
     p.set_defaults(func=cmd_preflight)

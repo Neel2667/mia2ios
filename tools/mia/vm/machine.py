@@ -296,9 +296,25 @@ class Machine:
         self.uc.reg_write(UC_ARM64_REG_X0, self.DTB_BASE)
         self.uc.reg_write(UC_ARM64_REG_X1, self.PAYLOAD_BASE)
 
-    def run(self, max_instructions: int = 2_000_000) -> MachineResult:
+    def entry(self, shim: bytes) -> int:
+        """Where the shim is entered: ``SHIM_BASE + text_offset``.
+
+        A real bootloader does not jump to the image's base -- it reads the arm64 Image
+        header and enters at ``text_offset``, which is what makes an image with a 64-byte
+        header work at all.  The VM does the same, so the header is exercised rather than
+        merely present.
+        """
+        from ..bootimg import shim_target
+        target = shim_target(shim)
+        if target is None:
+            return self.SHIM_BASE
+        return self.SHIM_BASE + target[0]
+
+    def run(self, max_instructions: int = 2_000_000,
+            entry: Optional[int] = None) -> MachineResult:
+        start = self.SHIM_BASE if entry is None else entry
         try:
-            self.uc.emu_start(self.SHIM_BASE, self.SHIM_BASE + 0x100000,
+            self.uc.emu_start(start, self.SHIM_BASE + 0x100000,
                               count=max_instructions)
         except UcError as exc:
             self.faults.append("the CPU stopped: %s" % exc)

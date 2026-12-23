@@ -46,17 +46,28 @@ this board. That is M3.
 
 ## M2 — preflight (done)
 
-`./mia preflight --payload out/payload.bin --bootimg out/boot.img` runs thirty checks.
+`./mia preflight` runs thirty-six checks over the payload, the boot image, the shim, the
+board package and the loader patch.
 
-**Check:** it currently reports **two errors**, and both are real:
+**Check:** `make check` reports **0 errors, 8 warnings**.
 
-1. `PAYLOAD_BASE 0xf0000000 is inside this phone's RAM` — the collision described in
-   `docs/BOOT-CHAIN.md` §3.
-2. `gic_redist must be 0x17b00000, not the reference phone's 0x17a60000`.
+The warnings are the driver gaps (storage, GPU, touch, CPU frequency, SPMI, Wi-Fi,
+cellular IPC, thermal). They are warnings and not errors because they do not make the
+image wrong — they make it incomplete. `STATUS.md` lists each one with what this phone has
+and what exists.
 
-Neither is a bug in this toolchain. They are the two things that must be fixed upstream
-before an image is handed to `fastboot`, and the tool's job is to refuse to be quiet
-about them.
+Without the board package the gate reports **1 error** — the reference phone's
+`gic_redist` — which is the honest answer, because that is what would actually run. The
+gate passes only when the artifact that carries this chip's value is present and correct.
+
+### A correction worth recording
+
+`PAYLOAD_BASE 0xf0000000 is inside this phone's RAM` used to be reported as an error, and
+it was wrong. The address is inside the RAM on *both* phones, and what keeps the payload
+safe is not the address but `choose_window`, which splits the largest free block around
+the reservation. Calling it an error sent the port chasing a patch for code that was
+already correct. The check now reports the geometry and verifies the split; see
+`docs/BOOT-CHAIN.md` §3.
 
 ## M3 — the board package (done, generated)
 

@@ -111,7 +111,8 @@ why the rest is not here:
 | An iOS userland | needs an **IPSW from Apple**. |
 | A loader for this board | the common repository's loader is an EFI application; this phone has no UEFI for its board, so the shim has to do the loader's UEFI half. |
 | eMMC, A5xx GPU, Synaptics touch, RPM clocks, SPMI buttons | each is a **from-scratch driver** against an XNU tree that cannot be compiled here. |
-| The `PAYLOAD_BASE` fix | upstream's `xnuloader/loader.c` — see `docs/BOOT-CHAIN.md` §3. |
+
+`STATUS.md` has the full table, with what this phone has and what exists for each one.
 
 The upstream project's own build documentation says a full boot needs "parts of the team's
 working tree that are not published yet." So this is not a gap that more work in this
@@ -141,20 +142,28 @@ the aDSP's own block (0x85600000-0x95000000); the kernel must never touch it
 On the phone the same write produces no error at all. It corrupts the modem.
 [`docs/VM.md`](docs/VM.md) states precisely what the VM can and cannot prove.
 
-## The two errors `mia preflight` reports today
+## What `mia preflight` reports today
 
-Both are real, both are upstream's to fix, and both are why this toolchain exists:
+**One error**, and it is real:
 
-1. **`PAYLOAD_BASE 0xf0000000 is inside this phone's RAM.`** The loader puts the payload
-   at 0xF0000000 and then claims the largest free block of RAM for the kernel. On the
-   reference phone (12 GiB) that address is far above the RAM. On this one it is the last
-   16 MiB of the RAM — inside the window the kernel is about to take.
-2. **`gic_redist must be 0x17b00000, not the reference phone's 0x17a60000.`** This chip's
-   redistributors start one megabyte higher. With the reference value the secondary cores
-   never come up.
+- **`gic_redist must be 0x17b00000, not the reference phone's 0x17a60000.`** This chip's
+  redistributors start one megabyte higher. With the reference value the secondary cores
+  never come up.
 
-`docs/PORT-PLAN.md` has the rest: seven milestones, each with a check that can be run
-before the next one, and the gate at M5 is *`mia preflight` reports zero errors*.
+`PAYLOAD_BASE 0xf0000000 is inside this phone's RAM` used to be the second error, and it
+was wrong. The address is inside the RAM on *both* phones — on the reference phone it is
+10.25 GiB below the top of 12 GiB, not above it — and what keeps the payload safe is not
+the address but `choose_window`, which splits the largest free block around the payload
+reservation before claiming anything for the kernel. `mia preflight` now reports the
+geometry as a fact and **verifies the split** instead of calling the address a fault.
+
+That matters because the old wording sent the port chasing a patch for code that was
+already correct. The one path that *did* bypass the split — `physbase=`, which forced a
+window of `MAX_MEM_SIZE` (7.75 GB) over a 4 GiB phone — is what
+`patches/jasmine_sprout-xnuloader.patch` closes.
+
+`docs/PORT-PLAN.md` has the rest: the milestones, each with a check that can be run
+before the next one, and `STATUS.md` lists exactly what is left and what is blocking it.
 
 ## Repository layout
 
@@ -164,29 +173,42 @@ tools/mia/                 the toolchain
   fdt.py                   flattened device tree: parse, inspect, rewrite
   hwmap.py                 the probes that turn a tree into a hardware map and boot-args
   preflight.py             the checks that stand between an image and the phone
+  boardpkg.py              the board package the common kernel builds from
   bootimg.py  payload.py   Android boot images (v0-v4) and the XNUP container
   img4.py  macho.py  gpt.py  Apple IMG3/IMG4, Mach-O arm64e, the phone's partition table
   vm/                      the bring-up VM: Unicorn CPU, this phone's memory map
   shim.py                  assembling vm/shim.S with Keystone
 vm/shim.S                  the boot shim, in AArch64 assembly
 device/jasmine_sprout/     this phone's profile: device.conf, soc.args, kernel config
-tests/                     53 tests, run against the phone's own device tree
+patches/                   the loader and kernel patches, each verified to apply
+tests/                     82 tests, run against the phone's own device tree
 docs/                      research, hardware, boot chain, VM, port plan
+STATUS.md                  what is verified, what is blocking, what is not claimed
 ```
 
 ## Tests
 
 ```console
 $ make test
-Ran 53 tests in 0.27s
+Ran 82 tests in 0.39s
 OK
 ```
 
-Two of them are load-bearing. `test_soc_args_match_the_reference_project` asserts that
-the nine `soc_*` values this tool derives from the tree equal the reference project's
-`soc.args` for this phone **exactly** — that equality is the only evidence anyone has that
-the reader is right without the phone in hand. `test_vm_faults_on_the_secure_firmware_memory`
-asserts that a shim writing where the modem lives faults.
+Several of them are load-bearing:
+
+* `test_soc_args_match_the_reference_project` asserts that the nine `soc_*` values this
+  tool derives from the tree equal the reference project's `soc.args` for this phone
+  **exactly** — that equality is the only evidence anyone has that the reader is right
+  without the phone in hand.
+* `test_vm_faults_on_the_secure_firmware_memory` asserts that a shim writing where the
+  modem lives faults.
+* `test_the_reference_value_is_caught` asserts that a board package carrying the
+  reference phone's `gic_redist` is rejected — the failure mode the package exists to
+  prevent.
+* `test_a_patch_that_does_not_fit_the_source_is_rejected` asserts that the loader patch
+  fails when its context has moved, rather than being assumed to apply.
+* `test_the_vm_enters_at_text_offset` asserts that the VM enters the shim where a real
+  bootloader would, so the Image header is exercised and not merely present.
 
 ## Licence and provenance
 

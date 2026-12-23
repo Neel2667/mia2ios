@@ -12,10 +12,13 @@
 
 PYTHON  ?= python3
 DTB     ?= tests/fixtures/jasmine_sprout-vendor.dtb
+# Upstream's window.c, for `make loader-patch`.  Not in this repository on purpose:
+# this project does not vendor upstream's source.
+LOADER_SRC ?= /tmp/hakios-xnu-kernel/arch/arm64/boot/src/window.c
 OUT     ?= out
 MIA     ?= ./mia
 
-.PHONY: all test doctor report shim payload bootimg boardpkg vm preflight-report check clean
+.PHONY: all test doctor report shim payload bootimg boardpkg vm preflight-report check loader-patch clean
 
 all: doctor report test shim payload bootimg boardpkg vm preflight-report
 
@@ -56,18 +59,33 @@ $(OUT)/jasmine_sprout/soc.dtsi: $(DTB)
 vm:
 	$(MIA) vm --dtb $(DTB) --payload $(OUT)/payload.bin
 
-# Print the report without failing, so `make all` shows the whole pipeline.  The two
-# errors it reports today are real and upstream's to fix (docs/PORT-PLAN.md, M2).
+# Print the report without failing, so `make all` shows the whole pipeline.
 preflight-report:
 	-$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
 		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
-		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi
+		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
+		--patch patches/jasmine_sprout-xnuloader.patch
 
 # The gate: this one fails while there are errors, and it is what has to pass before an
 # image is handed to `fastboot boot`.
+#
+# It is run with the board package and the loader patch, because those are the artifacts
+# that carry the values the check is about: platforms.h is generated from the board
+# package, and the payload carve-out is in the loader.  Without them the gate fails on
+# the reference phone's gic_redist -- which is the honest answer, since that is what
+# would actually run.
 check:
 	$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
-		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin
+		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
+		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
+		--patch patches/jasmine_sprout-xnuloader.patch
+
+# Regenerate the loader patch from a pristine copy of upstream's window.c.  The patch is
+# generated rather than hand-typed so its hunk headers are computed, not guessed.
+loader-patch:
+	$(PYTHON) tools/gen-loader-patch.py \
+		--pristine $(LOADER_SRC) \
+		--out patches/jasmine_sprout-xnuloader.patch
 
 clean:
 	rm -rf $(OUT)

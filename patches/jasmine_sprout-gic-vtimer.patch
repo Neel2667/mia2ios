@@ -1,0 +1,32 @@
+From: mia2ios
+Subject: [PATCH] gic_v3: make the EL1 virtual timer's INTID this chip's, not the architecture's
+
+GIC_INTID_VTIMER is 27, which is PPI 11 -- the non-secure *physical* timer.  The EL1
+virtual timer is PPI 3, INTID 19.
+
+On the Xiaomi Mi A2 (jasmine_sprout, SDM660) the phone's own device tree settles it:
+/soc/timer is an arm,armv8-timer node whose interrupts property names PPIs 1, 2, 3 and 0
+-- INTIDs 17, 18, 19 and 16 -- and 27 is not among them.  A kernel started with 27 waits
+on an interrupt the chip never raises, and stops at its first tick.
+
+The value is a #define here rather than a platform field: struct platform (src/platform.h)
+has no timer key, and platforms.h is generated from the board package by tools/boards.py
+gen.  So this cannot be carried in board.dts or soc.dtsi -- it has to be a kernel change.
+
+---
+ arch/arm64/kernel/gic_v3_irq.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+--- a/arch/arm64/kernel/gic_v3_irq.c
++++ b/arch/arm64/kernel/gic_v3_irq.c
+@@ -75,7 +75,9 @@
+ 
+ #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
+ #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
+-#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
++/* The EL1 virtual timer is PPI 3, INTID 19.  27 is PPI 11, the non-secure physical
++ * timer, and /soc/timer on this phone does not name it. */
++#define GIC_INTID_VTIMER        19          /* EL1 virtual timer PPI */
+ #define GIC_INTID_SPI_MIN       32
+ #define GIC_INTID_SPURIOUS_MIN  1020
+ #define GIC_INTID_SPURIOUS_MOST 1023        /* 1020 to 1023 are no interrupt; above them there are others */

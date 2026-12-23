@@ -198,6 +198,7 @@ class HardwareMap:
     panel: Dict[str, object] = field(default_factory=dict)
     reserved: List[Tuple[str, int, int]] = field(default_factory=list)
     memory: Optional[Tuple[int, int]] = None
+    timer_ppi: List[int] = field(default_factory=list)
     soc_args: List[Tuple[str, int]] = field(default_factory=list)
     absent: List[Tuple[str, str]] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
@@ -274,6 +275,44 @@ def resolve_phandle(fdt: Fdt, phandle: int) -> Optional[Node]:
         if node.u32("phandle") == phandle:
             return node
     return None
+
+
+def timer_ppi(hw: HardwareMap, fdt: Optional[Fdt] = None) -> List[int]:
+    """The PPIs the tree's ``arm,armv8-timer`` node names, in the order it lists them.
+
+    The kernel's ``gic_v3_irq.c`` has ``GIC_INTID_VTIMER 27`` compiled in, which is PPI 11.
+    This tree names PPIs 0 to 3 -- INTIDs 16 to 19 -- and 27 is not among them.  Reading
+    the node is what makes that a fact rather than a claim: the number the kernel uses has
+    to be one the tree offers.
+    """
+    if fdt is None:
+        return list(hw.timer_ppi)
+    out: List[int] = []
+    for node in fdt.root.walk():
+        if "arm,armv8-timer" not in (node.string("compatible") or ""):
+            continue
+        raw = node.get("interrupts")
+        if not raw:
+            continue
+        cells = [int.from_bytes(raw[i:i + 4], "big") for i in range(0, len(raw) - 3, 4)]
+        for at in range(0, len(cells) - 2, 3):
+            out.append(cells[at + 1])
+    return out
+
+
+def ram_window(hw: HardwareMap) -> Tuple[int, int, str]:
+    """The RAM window, ``(base, size, where_the_number_came_from)``.
+
+    The tree is asked first.  On this phone ``/memory`` is the zero-filled placeholder the
+    bootloader fills in, so the tree does **not** state the RAM: the answer comes from the
+    firmware's own memory map, and the third element says so rather than pretending the
+    tree said it.  Anything that reasons about RAM has to go through here, so that no
+    check silently depends on a constant that the tree contradicts.
+    """
+    if hw.memory is not None:
+        base, size = hw.memory
+        return base, size, "the tree's /memory node"
+    return (JASMINE["ram_base"], JASMINE["ram_size"], JASMINE["ram_base_source"])
 
 
 def build_map(fdt: Fdt, device: str = "jasmine_sprout") -> HardwareMap:
@@ -372,6 +411,18 @@ def build_map(fdt: Fdt, device: str = "jasmine_sprout") -> HardwareMap:
                 "/memory is the zero-filled placeholder the bootloader fills. The RAM base "
                 "is not in the tree -- it comes from the firmware's PlatformMemoryMapLib "
                 "(0x80000000 for this chip).")
+
+    # The timer's PPIs: the kernel's compiled-in INTID has to be one the tree offers.
+    hw.timer_ppi = timer_ppi(hw, fdt)
+    if hw.timer_ppi:
+        offered = sorted(set(hw.timer_ppi))
+        if (27 - 16) not in offered:
+            hw.warnings.append(
+                "the kernel's GIC_INTID_VTIMER is 27 (PPI %d), but /soc/timer names PPIs "
+                "%s (INTIDs %s): 27 is not among them. The EL1 virtual timer is PPI 3, "
+                "INTID 19."
+                % (27 - 16, ", ".join(str(p) for p in offered),
+                   ", ".join(str(16 + p) for p in offered)))
 
     hw.soc_args, hw.absent = soc_args(fdt, hw)
     return hw

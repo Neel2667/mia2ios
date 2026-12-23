@@ -48,33 +48,66 @@ would have done:
 reads the tree, walks the payload, reads the distributor, reads the timer, and reports.
 It does **not** start a loader, because there is no loader binary for this board yet.
 
-## 3. Where the payload goes, and why that is the first real problem
+## 3. Where the payload goes, and why the address is not the problem
 
-`xnuloader/loader.c` defines `PAYLOAD_BASE = 0xF0000000` and the boot shim copies the
-XNUP container there. The loader then asks the firmware for the memory map, takes the
-largest free block, and claims it for the kernel.
+`xnuloader` puts `PAYLOAD_BASE` at 0xF0000000 and the boot shim copies the XNUP container
+there. The loader then asks the firmware for the memory map, takes the largest free
+block, and claims it for the kernel.
 
 | | reference phone (`redwood`) | this phone (`jasmine_sprout`) |
 |---|---|---|
 | RAM | 0x80000000, 12 GiB → ends at 0x380000000 | 0x80000000, **4 GiB** → ends at 0x180000000 |
-| `PAYLOAD_BASE` | 0xF0000000 — **above** the RAM | 0xF0000000 — **the last 16 MiB of the RAM** |
-| consequence | the kernel never sees the payload | the kernel's window covers the payload |
+| `PAYLOAD_BASE` | 0xF0000000 — **inside** the RAM (10.25 GiB below its top) | 0xF0000000 — **inside** the RAM (2.25 GiB below its top) |
 
-This is not a tuning problem; it is a collision, and `mia preflight` reports it as an
-error. Two ways out, both real work:
+**The address is inside the RAM on both phones.** An earlier version of this document
+said 0xF0000000 was "above the RAM" on the reference phone and "the last 16 MiB of the
+RAM" on this one. Both were wrong: 0xF0000000 is 3.75 GiB, which is inside 12 GiB of RAM
+starting at 2 GiB, and the last 16 MiB of this phone's RAM is 0x17F000000-0x180000000,
+not 0xF0000000.
 
-1. **Move `PAYLOAD_BASE`** to somewhere the kernel will not claim. The phone's own tree
-   gives candidates: the splash region at 0x9d400000 (36 MiB, reserved for the
-   framebuffer) is too small for a 2.5 GB image, and the top of the RAM is exactly what
-   the kernel wants. There is no free 16 MiB at a fixed address that is not either
-   reserved or about to be claimed.
-2. **Make the loader's window exclude the top of the RAM.** The loader already takes the
-   largest free block; teaching it to leave the payload's 16 MiB alone is a change in
-   `xnuloader/loader.c`, in the block that picks the region.
+What keeps the payload safe is not the address. It is `choose_window`, in
+`arch/arm64/boot/src/window.c`, which splits the largest free block around the payload
+reservation before claiming anything:
 
-Option 2 is the one the port notes point at, and it is the one this toolchain is built
-to verify: `mia preflight` states the collision, and `mia vm` will fault on any access
-to the region once the loader is taught to reserve it.
+```c
+uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+...
+/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+if (lo < pay_hi && hi > pay_lo) {
+        uint64_t below = pay_lo > lo ? pay_lo - lo : 0, above = hi > pay_hi ? hi - pay_hi : 0;
+        if (below > above) { hi = pay_lo; } else { lo = pay_hi; }
+}
+```
+
+On this phone that leaves the kernel the part above the reservation,
+0xF4000000-0x180000000 — 2.19 GiB, which `MAX_MEM_SIZE` does not clip. The payload is
+never in the kernel's window.
+
+So `mia preflight` reports the geometry as a fact and then **verifies the split**, rather
+than treating the address as a fault. That is what `check_payload_carveout` does, and it is
+what `patches/jasmine_sprout-xnuloader.patch` is about: the split is correct on the path
+the loader takes by default, and the patch closes the one path that bypasses it.
+
+## 3b. What the patch changes, and what it does not
+
+`patches/jasmine_sprout-xnuloader.patch` makes two changes to `choose_window`:
+
+1. **The `forced_base` path bypassed the split.** When the kernel is started with
+   `physbase=`, `choose_window` set `best_base` to the forced address and `best_size` to
+   `MAX_MEM_SIZE` without looking at the payload reservation at all. A `physbase=` inside
+   the RAM would have put the kernel's window over the payload. The patch applies the same
+   split there.
+2. **`MAX_MEM_SIZE` is 7.75 GB and this phone has 4 GiB.** A forced base near the top of
+   the RAM asked for a window running past the end of the RAM, and
+   `allocate_pages(AllocateAddress, ...)` then failed with "no free range". The patch
+   clamps a forced window to the RAM the memory map actually offers.
+
+The patch does **not** add a timer INTID, and it cannot: `struct platform`
+(`src/platform.h`) has no such field, and `platforms.h` is generated from the board
+package by `tools/boards.py gen`. The timer's INTID is compiled into the kernel, in
+`arch/arm64/kernel/gic_v3_irq.c`, and is patched separately
+(`patches/jasmine_sprout-gic-vtimer.patch`).
+
 
 ## 4. The command line
 

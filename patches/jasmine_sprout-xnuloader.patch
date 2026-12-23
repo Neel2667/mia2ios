@@ -1,0 +1,73 @@
+From: mia2ios
+Subject: [PATCH] xnuloader: keep a forced kernel window off the payload and inside the RAM
+
+Two defects in choose_window(), both of which matter on a 4 GiB board.
+
+The payload carve-out is applied while the largest free block is being chosen, but the
+physbase= path set the window without it.  A forced base inside the RAM therefore put
+the kernel's window over the payload the loader had just been started with -- on this
+phone PAYLOAD_BASE is 0xF0000000, inside the 4 GiB of RAM, so a physbase= near it
+overlapped the reservation outright.
+
+MAX_MEM_SIZE is 7.75 GB.  A forced base near the top of a 4 GiB phone asked for a
+window running past the end of the RAM, and allocate_pages(AllocateAddress, ...) then
+failed, leaving the loader with "no free range" and the kernel nowhere to run.
+
+Both are fixed by applying the same two limits to a forced base that the largest free
+block already gets: clamp to the top of the RAM the firmware reports, and split around
+the payload reservation.
+
+---
+ arch/arm64/boot/src/window.c | 26 +++++++++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+--- a/arch/arm64/boot/src/window.c
++++ b/arch/arm64/boot/src/window.c
+@@ -63,6 +63,7 @@
+ 	uint64_t map_size = sizeof(map_buf), map_key, desc_size;
+ 	uint32_t desc_ver;
+ 	uint64_t best_base = 0, best_size = 0;
++	uint64_t ram_top = 0;
+ 	uint64_t pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE;
+ 
+ 	if (win_size != 0) {
+@@ -78,6 +79,9 @@
+ 			continue;
+ 		}
+ 		uint64_t lo = d->phys_start, hi = d->phys_start + (d->pages << 12);
++		if (hi > ram_top) {
++			ram_top = hi;             /* the top of the RAM the firmware reports */
++		}
+ 		/* the payload sits in RAM that UEFI may consider free: stay clear of it */
+ 		if (lo < pay_hi && hi > pay_lo) {
+ 			/* (the larger of what is left below it and above it; either may be nothing, and neither sum wraps) */
+@@ -103,6 +107,29 @@
+ 	} else if (pi->forced_base != 0) {
+ 		best_base = pi->forced_base;
+ 		best_size = MAX_MEM_SIZE;
++		/*
++		 * A forced base is subject to the same two limits as the largest free block:
++		 * it must not cover the payload reservation, and it must not run past the top
++		 * of the RAM.  Without this, physbase= inside the RAM put the kernel's window
++		 * over the payload it was started with, and a base near the top of a 4 GiB
++		 * board asked for a window past the end of the RAM, which allocate_pages()
++		 * refused with "no free range".
++		 */
++		if (ram_top != 0 && best_base + best_size > ram_top) {
++			best_size = ram_top - best_base;
++		}
++		if (best_base < pay_hi && best_base + best_size > pay_lo) {
++			/* keep the larger of what is left below the reservation and above it */
++			uint64_t below = best_base < pay_lo ? pay_lo - best_base : 0;
++			uint64_t above = best_base + best_size > pay_hi
++				? best_base + best_size - pay_hi : 0;
++			if (above > below) {
++				best_base = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
++				best_size = above;
++			} else {
++				best_size = below;
++			}
++		}
+ 	}
+ 	if (best_size > MAX_MEM_SIZE) {
+ 		best_size = MAX_MEM_SIZE;

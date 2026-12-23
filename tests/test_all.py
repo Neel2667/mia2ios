@@ -351,8 +351,34 @@ class ShimTest(unittest.TestCase):
         self.assertEqual(len(blob) % 4, 0)
 
     def test_starts_by_saving_the_two_pointers(self):
+        # The code is at text_offset, not at the image base: the first 64 bytes are the
+        # arm64 Linux Image header.
         blob = shim_mod.build(SHIM_SRC)
-        self.assertEqual(blob[:8], bytes.fromhex("f30300aaf40301aa"))  # mov x19,x0; mov x20,x1
+        at, _size = bootimg_mod.shim_target(blob)
+        self.assertEqual(blob[at:at + 8], bytes.fromhex("f30300aaf40301aa"))
+
+    def test_carries_an_arm64_image_header(self):
+        # Without this the image is a flat binary that only a loader already told its
+        # address can run -- which is what a boot image must not depend on.
+        blob = shim_mod.build(SHIM_SRC)
+        self.assertTrue(bootimg_mod.kernel_is_arm64(blob))
+        self.assertEqual(blob[56:60], b"ARMd")
+        at, size = bootimg_mod.shim_target(blob)
+        self.assertEqual(at, 0x40)
+        self.assertEqual(size, len(blob))
+        # code0 branches over the header, so entering at the image base also works.
+        self.assertEqual(int.from_bytes(blob[0:4], "little"), 0x14000010)
+
+    def test_the_vm_enters_at_text_offset(self):
+        from mia.vm.machine import Machine
+        blob = shim_mod.build(SHIM_SRC)
+        machine = Machine()
+        self.assertEqual(machine.entry(blob), Machine.SHIM_BASE + 0x40)
+
+    def test_a_flat_binary_is_entered_at_its_base(self):
+        from mia.vm.machine import Machine
+        machine = Machine()
+        self.assertEqual(machine.entry(b"\x00" * 64), Machine.SHIM_BASE)
 
     def test_rejects_bad_source(self):
         with self.assertRaises(shim_mod.AssembleError):
@@ -435,28 +461,65 @@ class PreflightTest(unittest.TestCase):
         with open(DTB, "rb") as fh:
             cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
 
-    def test_payload_placement_is_an_error_on_this_phone(self):
-        report = preflight_mod.check_payload_placement(self.hw, 4096)
-        self.assertFalse(report.ok)
-        self.assertTrue(any(f.area == "payload placement" for f in report.errors))
+    def test_the_ram_window_is_asked_of_the_tree_first(self):
+        # /memory is the zero-filled placeholder the bootloader fills, so the tree does
+        # not state the RAM and the answer has to say where it came from.
+        base, size, source = preflight_mod.ram_window(self.hw)
+        self.assertEqual(base, 0x80000000)
+        self.assertEqual(size, 0x100000000)
+        self.assertNotIn("tree", source.split(";")[0].lower(),
+                         "the tree does not state the RAM; the source must say so")
+        self.assertIn("PlatformMemoryMapLib", source)
 
-    def test_the_reason_is_the_ram_size_not_the_address(self):
-        # 0xF0000000 is safe on the reference phone only because it has 12 GiB of RAM;
-        # on this 4 GiB phone the same address is the last 16 MiB of the RAM.
+    def test_the_payload_address_is_inside_the_ram_and_says_where(self):
+        # 0xF0000000 is inside this phone's RAM, 2.25 GiB below its top, in the lower
+        # bank -- and it is NOT "the last 16 MiB", which an earlier version claimed.
         report = Report()
         preflight_mod.check_payload_placement(self.hw, 4096, report=report)
+        note = [f for f in report.findings if f.area == "payload placement"][0]
+        self.assertEqual(note.severity, preflight_mod.NOTE)
+        self.assertIn("2.25 GiB below", note.message)
+        self.assertIn("lower half", note.detail)
+        self.assertIn("0x17f000000-0x180000000", note.detail)
+        self.assertNotIn("last 16 MiB of the RAM", note.message)
+        self.assertNotIn("last 16 MiB of the RAM", note.detail)
+
+    def test_a_payload_past_the_top_of_the_ram_is_still_an_error(self):
+        # A base inside the RAM whose end runs past the top of it is a real fault, and
+        # the corrected wording must not have hidden it.
+        report = preflight_mod.check_payload_placement(self.hw, 0x200000,
+                                                       payload_base=0x17FFF0000)
         self.assertFalse(report.ok)
-        self.assertIn("4 GiB", report.errors[0].detail)
-        self.assertIn("%#x" % REFERENCE["ram_base"], report.errors[0].detail)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR
+                            and "past the top" in f.message for f in report.findings))
+
+    def test_the_carve_out_is_what_makes_the_address_safe(self):
+        # The loader splits the largest free block at the payload reservation.  Without
+        # that split the address inside the RAM would be a real error.
+        report = preflight_mod.check_payload_carveout("")
+        self.assertFalse(report.ok)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR for f in report.findings))
+
+    def test_a_source_that_mentions_the_payload_only_in_a_comment_is_not_a_carve_out(self):
+        source = ("/* PAYLOAD_BASE and PAYLOAD_MAX_SIZE are the reservation. */\n"
+                  "static int choose_window(void) { return 1; }\n")
+        report = preflight_mod.check_payload_carveout(source)
+        self.assertFalse(report.ok)
 
     def test_platform_table_flags_the_redistributor(self):
         report = preflight_mod.check_platform_table(self.hw)
         self.assertFalse(report.ok)
         self.assertTrue(any("0x17b00000" in f.message for f in report.errors))
 
-    def test_platform_table_flags_the_timer_intid(self):
-        report = preflight_mod.check_platform_table(self.hw)
-        self.assertTrue(any("INTID 19" in f.message for f in report.findings))
+    def test_the_timer_is_compared_with_the_trees_own_ppi_list(self):
+        report = preflight_mod.check_timer(self.hw)
+        finding = [f for f in report.findings if f.area == "timer"][0]
+        self.assertEqual(finding.severity, preflight_mod.WARNING)
+        self.assertIn("27", finding.message)
+        self.assertIn("16, 17, 18, 19", finding.message)
+        self.assertIn("INTID 19", finding.detail)
+        # The number is not a loader field, and the finding has to say so.
+        self.assertIn("not a board-package value", finding.detail)
 
     def test_secure_memory_is_reported(self):
         report = preflight_mod.check_secure_regions(self.hw, payload_mod.PAYLOAD_BASE, 4096)
@@ -469,10 +532,19 @@ class PreflightTest(unittest.TestCase):
         self.assertIn("driver gap", areas)
         self.assertGreaterEqual(len(report.warnings), 6)
 
-    def test_full_report_has_the_two_known_errors(self):
+    def test_the_full_report_has_exactly_the_errors_that_are_real(self):
+        # One error, not two: the payload placement was never a fault -- the loader
+        # splits its window around the reservation -- and calling it one sent the port
+        # chasing a patch for code that was already correct.  What is left is the
+        # reference phone's gic_redist, which is genuinely wrong for this chip.
         report = preflight_mod.preflight(self.hw, payload=b"\0" * 4096)
         self.assertFalse(report.ok)
-        self.assertEqual(len(report.errors), 2)
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(report.errors[0].area, "platform table")
+        self.assertIn("0x17b00000", report.errors[0].message)
+        # And the payload placement is reported, as a fact, not as a fault.
+        self.assertTrue(any(f.area == "payload placement" and f.severity == preflight_mod.NOTE
+                            for f in report.findings))
 
 
 if __name__ == "__main__":
@@ -500,9 +572,32 @@ class BoardPackageTest(unittest.TestCase):
         import shutil
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
-    def test_generates_three_files(self):
+    def test_generates_four_files(self):
         self.assertEqual([os.path.basename(p) for p in self.paths],
-                         ["board.dts", "soc.dtsi", "README.md"])
+                         ["board.dts", "soc.dtsi", "README.md", "memory.conf"])
+
+    def test_the_carve_out_is_written_as_data(self):
+        # The board package has no key for this, so it is written where a check can read
+        # it -- and the VM's own unmapped region is compared against it.
+        with open(os.path.join(self.tmp, "memory.conf"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("carveout 0x85600000 0xfa00000", text)
+        self.assertIn("modem_fw_region", text)
+        self.assertIn("adsp_fw_region", text)
+
+    def test_the_carve_out_matches_the_vms_unmapped_region(self):
+        from mia.vm.machine import Machine
+        with open(DTB, "rb") as fh:
+            hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        machine = Machine(hw=hw)
+        unmapped = [(r.base, r.size) for r in machine.unmapped]
+        self.assertEqual(len(unmapped), 1)
+        base, size = unmapped[0]
+        self.assertEqual((base, size), (0x85600000, 0x95000000 - 0x85600000))
+        # And the tree's own regions are inside it.
+        for name, address, region_size in secure_regions(hw):
+            self.assertGreaterEqual(address, base)
+            self.assertLessEqual(address + region_size, base + size)
 
     def test_gic_redist_is_this_chips_not_the_reference_phones(self):
         self.assertIn("gic-redist = <0x17b00000>;", self.soc)
@@ -548,3 +643,132 @@ class BoardPackageTest(unittest.TestCase):
     def test_features_is_empty(self):
         # No driver has been seen to work on this board, so none may be listed.
         self.assertIn("features = <>;", self.board)
+
+
+# --------------------------------------------------------------------------
+class LoaderPatchTest(unittest.TestCase):
+    """The loader patch: a claim about upstream's code, checked rather than trusted."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patch_path = os.path.join(REPO, "patches", "jasmine_sprout-xnuloader.patch")
+        with open(cls.patch_path, encoding="utf-8") as fh:
+            cls.patch = fh.read()
+        cls.files = preflight_mod.parse_patch(cls.patch)
+
+    def test_it_names_one_file(self):
+        self.assertEqual(list(self.files), ["arch/arm64/boot/src/window.c"])
+
+    def test_every_hunk_has_context_and_a_change(self):
+        for hunks in self.files.values():
+            for hunk in hunks:
+                body = hunk[1:]
+                self.assertTrue(any(l[:1] == " " for l in body),
+                                "a hunk with no context can apply anywhere")
+                self.assertTrue(any(l[:1] in ("+", "-") for l in body),
+                                "a hunk with no change is a no-op")
+
+    def test_the_patched_source_still_carves_the_payload_out(self):
+        # The property the patch exists for, checked on the code the patch produces.
+        for name, hunks in self.files.items():
+            report = preflight_mod.check_loader_patch(self.patch)
+        self.assertTrue(report.ok, [f.message for f in report.errors])
+        self.assertTrue(any(f.severity == preflight_mod.OK and f.area == "payload carve-out"
+                            for f in report.findings))
+
+    def test_the_patch_adds_the_two_limits_it_claims(self):
+        text = preflight_mod.patch_post_image(self.files["arch/arm64/boot/src/window.c"])
+        # the clamp to the top of the RAM
+        self.assertIn("ram_top", text)
+        self.assertIn("best_size = ram_top - best_base;", text)
+        # and the split around the reservation, on the forced path too
+        self.assertIn("pay_lo", text)
+        self.assertIn("pay_hi", text)
+
+    def test_a_patch_with_no_file_header_is_rejected(self):
+        report = preflight_mod.check_loader_patch("Subject: nothing here\n")
+        self.assertFalse(report.ok)
+        self.assertTrue(any("no file header" in f.message for f in report.errors))
+
+    def test_a_patch_that_does_not_fit_the_source_is_rejected(self):
+        # The stronger check: applied to the file it was written against, a patch whose
+        # context has moved has to fail rather than be assumed to apply.
+        wrong = "arch/arm64/boot/src/window.c"
+        report = preflight_mod.check_loader_patch(self.patch, pristine={wrong: "int main;\n"})
+        self.assertFalse(report.ok)
+        self.assertTrue(any("does not apply cleanly" in f.message for f in report.errors))
+
+    def test_the_kernel_timer_patch_is_a_kernel_change(self):
+        path = os.path.join(REPO, "patches", "jasmine_sprout-gic-vtimer.patch")
+        with open(path, encoding="utf-8") as fh:
+            patch = fh.read()
+        files = preflight_mod.parse_patch(patch)
+        self.assertEqual(list(files), ["arch/arm64/kernel/gic_v3_irq.c"])
+        text = preflight_mod.patch_post_image(files["arch/arm64/kernel/gic_v3_irq.c"])
+        self.assertIn("GIC_INTID_VTIMER        19", text)
+        self.assertNotIn("GIC_INTID_VTIMER        27", text)
+
+
+# --------------------------------------------------------------------------
+class KernelConfigTest(unittest.TestCase):
+    """The kernel config fragment: what is left out, and why."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(REPO, "device", "jasmine_sprout", "configs",
+                            "jasmine_sprout.config")
+        with open(path, encoding="utf-8") as fh:
+            cls.text = fh.read()
+
+    # The Kconfig symbols the common kernel actually describes, as read out of its
+    # drivers/board/Kconfig and arch/arm64/Kconfig.  A fragment naming anything else is
+    # rejected by tools/kconfig.py, so the names have to be these.
+    REAL_SYMBOLS = {
+        "ADRENO_A6XX", "AUDIO_DSP", "BACKLIGHT", "BATTERY_FROM_LOADER", "BT_WCN6750",
+        "BT_WCN_UART", "CAMERA_SM7325", "HAPTIC", "IMU_LSM6DSO", "MODEM_SM7325",
+        "PROFILER", "QCOM_BUTTONS", "QCOM_CMD_DB", "QCOM_CPUFREQ", "QCOM_DDR_VOTE",
+        "QCOM_GCC", "QCOM_GENI", "QCOM_GLINK", "QCOM_QRTR", "QCOM_RPMH", "QCOM_RTC",
+        "QCOM_SCM", "QCOM_SCMI_PERF", "QCOM_SMEM", "QCOM_SMMU", "QCOM_SPMI",
+        "QCOM_THERMAL", "QCOM_TLMM", "QCOM_UFS", "SPEAKER_AMPS", "TORCH",
+        "TOUCH_FT5X06", "TOUCH_FTS", "TOUCH_GOODIX", "WIFI_WCN6750",
+    }
+
+    def _names(self):
+        import re
+        return set(re.findall(r"^CONFIG_([A-Z0-9_]+)\s+(?:is set|is not set)",
+                              self.text, re.M))
+
+    def test_every_symbol_is_one_upstream_describes(self):
+        # This is the check that stops the fragment from being invented: an earlier
+        # version of this file named CONFIG_HAKIOS_UFS, CONFIG_HAKIOS_IPCC and
+        # CONFIG_HAKIOS_THERMAL_TM, none of which exist.
+        self.assertEqual(self._names() - self.REAL_SYMBOLS, set())
+
+    def test_the_reference_phones_drivers_are_left_out(self):
+        for name in ("QCOM_UFS", "ADRENO_A6XX", "TOUCH_GOODIX", "WIFI_WCN6750",
+                     "BT_WCN6750", "QCOM_CMD_DB", "QCOM_THERMAL", "MODEM_SM7325"):
+            self.assertIn("CONFIG_%s is not set" % name, self.text,
+                          "the reference phone's %s driver must not be started" % name)
+
+    def test_what_is_left_in_is_stated_with_what_it_needs(self):
+        for name in ("QCOM_CPUFREQ", "QCOM_SMEM", "QCOM_GLINK", "QCOM_SPMI"):
+            self.assertIn("CONFIG_%s is set" % name, self.text)
+
+    def test_it_says_it_has_not_been_compiled(self):
+        # The SDK is not available here, so the fragment is a statement of intent.  A
+        # config that reads as though it had been built would be a claim it cannot back.
+        self.assertIn("NOT been compiled", self.text)
+        self.assertIn("iPhoneOS SDK is not available", self.text)
+
+    def test_ipcc_and_aoss_are_not_claimed_as_symbols(self):
+        # There is no such Kconfig symbol; saying so is the honest answer, and inventing
+        # one would be the kind of claim this file exists to avoid.
+        # Not as a directive -- the comment may name them to say they do not exist.
+        self.assertNotIn("CONFIG_QCOM_IPCC is", self.text)
+        self.assertNotIn("CONFIG_QCOM_AOSS is", self.text)
+        self.assertIn("There is no CONFIG_QCOM_IPCC", self.text)
+
+    def test_the_timer_is_named_as_a_patch_not_a_symbol(self):
+        self.assertIn("GIC_INTID_VTIMER", self.text)
+        self.assertIn("jasmine_sprout-gic-vtimer.patch", self.text)
+        self.assertNotIn("CONFIG_QCOM_TIMER", self.text)

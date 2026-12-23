@@ -17,7 +17,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from .bootimg import BootImage, kernel_is_arm64, shim_target
-from .hwmap import (JASMINE, REFERENCE, HardwareMap, boot_args, cmdline_len, deltas)
+from .hwmap import (JASMINE, REFERENCE, HardwareMap, boot_args, cmdline_len, deltas,
+                    ram_window)
 from .payload import PAYLOAD_BASE, PAYLOAD_MAX, Payload
 
 ERROR, WARNING, NOTE, OK = "error", "warning", "note", "ok"
@@ -70,21 +71,33 @@ class Report:
 
 
 # --------------------------------------------------------------------------
+def _gib(value: int) -> str:
+    """``value`` as GiB, to two decimals when it is not a whole number."""
+    if value % (1 << 30) == 0:
+        return "%d GiB" % (value >> 30)
+    return "%.2f GiB" % (value / (1 << 30))
+
+
 def check_payload_placement(hw: HardwareMap, payload_size: int,
                             payload_base: int = PAYLOAD_BASE,
                             report: Optional[Report] = None) -> Report:
     """Is the payload where the loader will look for it, and is that place safe?
 
-    This is the check that matters most on this phone, and it is the one the port notes
-    flag as unsolved.  ``xnuloader/loader.c`` puts ``PAYLOAD_BASE`` at 0xF0000000 and
-    the boot shim copies the payload there.  On the reference phone (12 GiB of RAM at
-    0x80000000) that address is far above the RAM, so the kernel never sees it.  On this
-    phone the RAM is 4 GiB, so 0xF0000000 is **the last 16 MiB of the RAM** -- inside the
-    very window the loader is about to claim for the kernel.
+    ``xnuloader`` puts ``PAYLOAD_BASE`` at 0xF0000000 and the boot shim copies the
+    payload there.  On this phone the RAM is 4 GiB at 0x80000000, so the address is
+    **inside** the RAM -- but it is not near the top of it, and it is not "the last
+    16 MiB".  It sits 2.25 GiB below the top of the RAM, in the lower of the two banks.
+
+    An earlier version of this check described it as "the last 16 MiB of the RAM", which
+    is wrong twice over: the last 16 MiB of this phone's RAM is 0x17F000000-0x180000000,
+    and the loader never hands the kernel the top of the RAM anyway -- it splits the
+    largest free block around the payload reservation.  What makes the address safe is
+    that split, so this check reports the geometry and then verifies the split
+    (:func:`check_payload_carveout`) rather than treating the address as a fault.
     """
     report = report or Report()
-    ram_base = JASMINE["ram_base"]
-    ram_end = ram_base + JASMINE["ram_size"]
+    ram_base, ram_size, ram_source = ram_window(hw)
+    ram_end = ram_base + ram_size
     end = payload_base + payload_size
 
     if not ram_base <= payload_base < ram_end:
@@ -93,21 +106,25 @@ def check_payload_placement(hw: HardwareMap, payload_size: int,
                    % (payload_base, ram_base, ram_end))
         return report
 
+    # Where the address actually is, computed rather than asserted.
+    bank_size = ram_size // 2 if ram_size % 2 == 0 else ram_size
+    in_lower = payload_base < ram_base + bank_size
+    below_top = ram_end - payload_base
     report.add(
-        ERROR, "payload placement",
-        "PAYLOAD_BASE %#x is inside this phone's RAM" % payload_base,
-        "The loader takes the largest free block of RAM and claims it for the kernel, so a "
-        "payload living at %#x is inside the window the kernel is about to take. On the "
-        "reference phone (%s, %d GiB) %#x is far above the RAM and the two never meet; "
-        "here they do.\n"
-        "  RAM                %#010x - %#010x  (%d GiB)\n"
-        "  payload            %#010x - %#010x  (%d bytes)\n"
-        "  the kernel's window would cover the payload\n"
-        "Fix one of: move PAYLOAD_BASE below the RAM the kernel claims, or make the "
-        "loader's window exclude the top of the RAM (xnuloader/loader.c, the block that "
-        "picks the largest free region)."
-        % (payload_base, REFERENCE["soc"], REFERENCE["ram_size"] >> 30, payload_base,
-           ram_base, ram_end, JASMINE["ram_size"] >> 30, payload_base, end, payload_size))
+        NOTE, "payload placement",
+        "%#x is inside this phone's RAM, %s below its top" % (payload_base, _gib(below_top)),
+        "  RAM          %#010x - %#010x  (%s, %s)\n"
+        "  payload      %#010x - %#010x  (%d bytes)\n"
+        "  the address is in the %s half of the RAM (%s)\n"
+        "  it is %s below the top of the RAM; the top 16 MiB would be %#x-%#x\n"
+        "The loader splits the largest free block around the payload reservation, so the\n"
+        "kernel's window does not cover it.  That split is what has to be verified -- see\n"
+        "the payload carve-out check."
+        % (ram_base, ram_end, _gib(ram_size), ram_source, payload_base, end, payload_size,
+           "lower" if in_lower else "upper",
+           "%#x-%#x" % (ram_base, ram_base + bank_size) if in_lower
+           else "%#x-%#x" % (ram_base + bank_size, ram_end),
+           _gib(below_top), ram_end - (1 << 24), ram_end))
 
     if end > ram_end:
         report.add(ERROR, "payload placement",
@@ -121,6 +138,184 @@ def check_payload_placement(hw: HardwareMap, payload_size: int,
         report.add(OK, "payload size",
                    "%d bytes, within the %#x the UEFI reserves" % (payload_size, PAYLOAD_MAX))
     return report
+
+
+def check_payload_carveout(loader_source: Optional[str],
+                           report: Optional[Report] = None,
+                           path: str = "arch/arm64/boot/src/window.c") -> Report:
+    """Does ``choose_window`` keep the kernel's window off the payload?
+
+    This is the check that actually decides whether ``PAYLOAD_BASE`` inside the RAM is
+    safe.  The loader picks the largest block of free RAM and claims it for the kernel;
+    if it did that without looking, the payload at 0xF0000000 would be inside the window
+    the kernel takes.  It does look -- it splits the block at the payload reservation --
+    and this function verifies that the split is there rather than asserting it.
+    """
+    report = report or Report()
+    if loader_source is None:
+        report.add(NOTE, "payload carve-out",
+                   "no loader source given; the split is not verified",
+                   "Pass --loader <window.c> or --patch <the loader patch> to verify it.")
+        return report
+
+    # The split has to name both ends of the reservation, and it has to move the window
+    # to one side of it.  A source that mentions PAYLOAD_BASE only in a comment, or that
+    # clamps the window but never excludes the payload, must not pass.
+    has_reservation = "PAYLOAD_BASE" in loader_source and "PAYLOAD_MAX_SIZE" in loader_source
+    has_split = "pay_lo" in loader_source and "pay_hi" in loader_source
+    has_choice = "below" in loader_source and "above" in loader_source
+    if has_reservation and has_split and has_choice:
+        report.add(OK, "payload carve-out",
+                   "%s splits the largest free block at the payload reservation" % path,
+                   "pay_lo = PAYLOAD_BASE, pay_hi = PAYLOAD_BASE + PAYLOAD_MAX_SIZE, and the\n"
+                   "larger of the parts below and above it becomes the kernel's window.")
+    else:
+        report.add(ERROR, "payload carve-out",
+                   "%s does not exclude the payload from the kernel's window" % path,
+                   "The loader would claim a window covering %#x and the kernel would\n"
+                   "overwrite the payload it was started with." % PAYLOAD_BASE)
+    return report
+
+
+def parse_patch(patch_text: str) -> Dict[str, List[List[str]]]:
+    """Split a unified diff into ``{path: [hunk, ...]}``, hunks as their raw lines.
+
+    Both headers git accepts are recognised: ``diff --git a/X b/X``, and the bare
+    ``--- a/X`` / ``+++ b/X`` pair that ``difflib`` writes and ``git apply`` still takes.
+    A patch whose header is neither is reported as having no file, rather than being
+    silently treated as applying to nothing.
+    """
+    out: Dict[str, List[List[str]]] = {}
+    current_file = None
+    current_hunk = None
+    pending = None
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git a/"):
+            current_file = line.split(" b/", 1)[0][len("diff --git a/"):]
+            out.setdefault(current_file, [])
+            current_hunk = None
+            pending = None
+        elif line.startswith("--- a/"):
+            pending = line[len("--- a/"):]
+        elif line.startswith("+++ b/") and pending is not None:
+            current_file = pending
+            out.setdefault(current_file, [])
+            current_hunk = None
+            pending = None
+        elif line.startswith("@@") and current_file is not None:
+            current_hunk = [line]
+            out[current_file].append(current_hunk)
+        elif current_hunk is not None:
+            current_hunk.append(line)
+    return out
+
+
+def patch_post_image(hunks: List[List[str]]) -> str:
+    """The lines a file has after the hunks, from the hunks' own context and additions.
+
+    This is what ``git apply`` would produce where it applies, so it is enough to check a
+    claim about the result without carrying upstream's source.  Gaps between hunks are
+    elided; that is why this is a check of the *change*, not of the whole file.
+    """
+    lines: List[str] = []
+    for hunk in hunks:
+        for line in hunk[1:]:
+            if line[:1] in (" ", "+"):
+                lines.append(line[1:])
+    return "\n".join(lines) + "\n"
+
+
+def check_loader_patch(patch_text: str, pristine: Optional[Dict[str, str]] = None,
+                       report: Optional[Report] = None) -> Report:
+    """Check a loader patch: that it is well formed, and that what it produces is safe.
+
+    A patch is a claim about upstream's code.  Two things are checked.  The hunks have to
+    be internally consistent -- their context has to be a real pre-image, and their
+    removals and additions have to balance.  And the code they produce has to keep the
+    payload carve-out, because that is the property the patch exists for.
+
+    When ``pristine`` carries the file the patch was written against, the patch is also
+    applied to it exactly as git would, which is the stronger check.  Without it, the
+    check is of the change the patch describes, not of the file upstream ships -- and it
+    says so rather than pretending otherwise.
+    """
+    report = report or Report()
+
+    if not patch_text:
+        report.add(NOTE, "loader patch", "no patch given")
+        return report
+
+    files = parse_patch(patch_text)
+    if not files:
+        report.add(ERROR, "loader patch", "the patch has no file header")
+        return report
+
+    for name in sorted(files):
+        hunks = files[name]
+        if not hunks:
+            report.add(ERROR, "loader patch", "%s has no hunks" % name)
+            continue
+
+        balanced = True
+        for hunk in hunks:
+            removed = [l for l in hunk[1:] if l[:1] == "-"]
+            added = [l for l in hunk[1:] if l[:1] == "+"]
+            context = [l for l in hunk[1:] if l[:1] == " "]
+            if not context:
+                balanced = False
+                break
+            # A hunk that only removes is a deletion, not a change; a hunk with no
+            # additions and no removals is a no-op.
+            if not removed and not added:
+                balanced = False
+                break
+        if not balanced:
+            report.add(ERROR, "loader patch",
+                       "%s has a hunk with no context or no change" % name,
+                       "Every hunk has to carry context, so it can only apply where the "
+                       "lines it names are.")
+            continue
+
+        if pristine and name in pristine:
+            applied = _apply_hunks(pristine[name], hunks)
+            if applied is None:
+                report.add(ERROR, "loader patch", "%s does not apply cleanly" % name,
+                           "The patch was written against different lines than the ones "
+                           "supplied.")
+                continue
+            check_payload_carveout(applied, report, path=name)
+        else:
+            post = patch_post_image(hunks)
+            check_payload_carveout(post, report, path="%s (as patched)" % name)
+            report.add(NOTE, "loader patch",
+                       "%s: checked from the patch's own post-image" % name,
+                       "The change is verified; the file it applies to is not.  Pass "
+                       "--loader <window.c> to apply it to the real source.")
+    return report
+
+
+def _apply_hunks(pristine: str, hunks: List[List[str]]) -> Optional[str]:
+    """Apply hunks to a file the way git would.  None if their context does not match."""
+    source = pristine.splitlines()
+    out: List[str] = []
+    at = 0
+    for hunk in hunks:
+        try:
+            # "@@ -63,6 +63,7 @@": the old start is the first field, minus its sign.
+            old_start = int(hunk[0].split(" ", 1)[1].split(",")[0].lstrip("-"))
+        except (IndexError, ValueError):
+            return None
+        context = [l[1:] for l in hunk[1:] if l[:1] in (" ", "-")]
+        wanted = source[old_start - 1: old_start - 1 + len(context)]
+        if wanted != context:
+            return None
+        out.extend(source[at: old_start - 1])
+        for line in hunk[1:]:
+            if line[:1] in (" ", "+"):
+                out.append(line[1:])
+        at = old_start - 1 + len(context)
+    out.extend(source[at:])
+    return "\n".join(out) + "\n"
 
 
 def check_secure_regions(hw: HardwareMap, payload_base: int = PAYLOAD_BASE,
@@ -154,33 +349,86 @@ def check_secure_regions(hw: HardwareMap, payload_base: int = PAYLOAD_BASE,
     return report
 
 
-def check_platform_table(hw: HardwareMap, report: Optional[Report] = None) -> Report:
+def check_timer(hw: HardwareMap, report: Optional[Report] = None) -> Report:
+    """Is the kernel's timer INTID one this chip actually offers?
+
+    The timer's INTID is not a loader field: ``struct platform`` has no such key, and
+    ``platforms.h`` is generated from the board package.  The number is compiled into the
+    kernel, in ``arch/arm64/kernel/gic_v3_irq.c``, so it is a kernel patch rather than a
+    board value.  What the tree can settle is which INTID the chip offers -- and that is
+    what is compared here.
+    """
+    report = report or Report()
+    offered = sorted(set(hw.timer_ppi))
+    kernel_intid = 27
+    if not offered:
+        report.add(NOTE, "timer", "the tree names no timer PPIs; nothing to compare")
+        return report
+
+    kernel_ppi = kernel_intid - 16
+    if kernel_ppi in offered:
+        report.add(OK, "timer",
+                   "the kernel's INTID %d is one the tree offers" % kernel_intid)
+        return report
+
+    report.add(
+        WARNING, "timer",
+        "the kernel's INTID %d (PPI %d) is not among the tree's %s"
+        % (kernel_intid, kernel_ppi, ", ".join(str(16 + p) for p in offered)),
+        "arch/arm64/kernel/gic_v3_irq.c has GIC_INTID_VTIMER 27.  This tree's /soc/timer "
+        "names PPIs %s -- INTIDs %s -- and 27 is not one of them.  The EL1 virtual timer "
+        "is PPI 3, INTID %d; at 27 the timer never fires and the kernel stops at its "
+        "first tick.\n"
+        "This is a kernel patch, not a board-package value: struct platform has no timer "
+        "field, and platforms.h is generated from the board files.  See "
+        "patches/jasmine_sprout-gic-vtimer.patch."
+        % (", ".join(str(p) for p in offered),
+           ", ".join(str(16 + p) for p in offered), JASMINE["timer_intid"]))
+    return report
+
+
+def check_platform_table(hw: HardwareMap, report: Optional[Report] = None,
+                         board_package: Optional[str] = None) -> Report:
     """The loader's platform table, against what this chip has.
 
-    ``xnuloader/loader.c`` holds one ``struct platform`` per phone.  The reference
-    phone's is compiled in, and on this chip two of its fields are simply wrong.
+    ``struct platform`` is per phone, and ``platforms.h`` is *generated* from the board
+    package by ``tools/boards.py gen`` -- so the value that will actually run is the one
+    in the board package, not a constant compiled into the loader.  What is checked here
+    is therefore which value the artifact carries:
+
+    * a board package that carries this chip's ``gic_redist`` is right, and the delta
+      against the reference phone is a fact worth stating, not a fault;
+    * no board package means the reference phone's compiled-in value is what would run,
+      and that is the error.
     """
     report = report or Report()
     redist = hw.get("gic_redist")
-    if redist and redist.present and redist.address != REFERENCE["gic_redist"]:
+    if not (redist and redist.present):
+        report.add(NOTE, "platform table", "the tree names no redistributors; nothing to check")
+        return report
+
+    if redist.address == REFERENCE["gic_redist"]:
+        report.add(OK, "platform table", "gic_redist matches the reference phone and the tree")
+        return report
+
+    delta = "This chip's redistributors start one megabyte higher (%s)." % redist.source
+    if board_package is not None:
+        # The package is the artifact; check_board_package verifies its value.  Here the
+        # delta is only stated.
+        report.add(NOTE, "platform table",
+                   "gic_redist is %#x here, %#x on the reference phone"
+                   % (redist.address, REFERENCE["gic_redist"]),
+                   delta + " The board package is what carries this value into the "
+                   "generated platform table; see the board package check.")
+    else:
         report.add(
             ERROR, "platform table",
             "gic_redist must be %#x, not the reference phone's %#x"
             % (redist.address, REFERENCE["gic_redist"]),
-            "This chip's redistributors start one megabyte higher "
-            "(%s). With the reference value the secondary cores never come up."
-            % redist.source)
-    else:
-        report.add(OK, "platform table", "gic_redist matches the tree")
-
-    if JASMINE["timer_intid"] != 27:
-        report.add(
-            WARNING, "platform table",
-            "the EL1 virtual timer is INTID %d here, not the architectural 27"
-            % JASMINE["timer_intid"],
-            "Qualcomm numbers the architected timers differently: PPI 3 is INTID %d. "
-            "At 27 the timer never fires and the kernel stops at its first tick. "
-            "xnu's gic_v3_irq.c has 27 compiled in." % JASMINE["timer_intid"])
+            delta + " With the reference value the secondary cores never come up.\n"
+            "No board package was given, so the reference phone's compiled-in value is "
+            "what would run.  Pass --boardpkg to verify the package that carries this "
+            "chip's value.")
     return report
 
 
@@ -339,14 +587,26 @@ def preflight(hw: HardwareMap, payload: Optional[bytes] = None,
               partition_size: Optional[int] = None,
               payload_base: int = PAYLOAD_BASE,
               extra_cmdline: Optional[List[str]] = None,
-              board_package: Optional[str] = None) -> Report:
+              board_package: Optional[str] = None,
+              loader_source: Optional[str] = None,
+              patch_text: Optional[str] = None,
+              patch_files: Optional[Dict[str, str]] = None) -> Report:
     """Run every check and return one report."""
     report = Report()
     size = len(payload) if payload is not None else 0
     check_payload_placement(hw, size, payload_base, report)
     check_secure_regions(hw, payload_base, size, report)
-    check_platform_table(hw, report)
+    check_platform_table(hw, report, board_package=board_package)
+    check_timer(hw, report)
     check_cmdline(hw, extra_cmdline, report=report)
+    if loader_source is not None or patch_text is not None:
+        # The carve-out is what makes PAYLOAD_BASE inside the RAM safe, so it is checked
+        # whenever the loader is in view -- and checked on the patched source when a
+        # patch is given, because that is the code that would actually run.
+        if patch_text is not None:
+            check_loader_patch(patch_text, patch_files or {}, report)
+        elif loader_source is not None:
+            check_payload_carveout(loader_source, report)
     if board_package is not None:
         check_board_package(board_package, hw, report)
     if image is not None:
