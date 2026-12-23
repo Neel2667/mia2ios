@@ -276,9 +276,14 @@ def cmd_preflight(args) -> int:
     partition_size = None
     if args.partition_size:
         partition_size = int(args.partition_size, 0)
+    board_package = None
+    if args.boardpkg:
+        with open(args.boardpkg, "r", encoding="utf-8") as fh:
+            board_package = fh.read()
     report = preflight_mod.preflight(hw, payload=payload, image=image, shim=shim,
                                      partition_size=partition_size,
-                                     extra_cmdline=args.extra or None)
+                                     extra_cmdline=args.extra or None,
+                                     board_package=board_package)
     print(report.render())
     return 0 if report.ok else 1
 
@@ -318,6 +323,22 @@ def cmd_report(args) -> int:
         print("  - %s" % warning)
     for name, why in hw.absent:
         print("  - %s: %s" % (name, why))
+    return 0
+
+
+def cmd_boardpkg(args) -> int:
+    from . import boardpkg as boardpkg_mod
+    written = boardpkg_mod.generate(args.dtb, args.out)
+    for path in written:
+        print("%s: %d bytes" % (path, os.path.getsize(path)))
+    if not args.quiet:
+        print()
+        print("drop these into arch/arm64/boot/dts/jasmine_sprout/ of the common kernel")
+        print("repository, then:  make jasmine_sprout_defconfig && make kernel")
+        print()
+        print("the package is derived, not transcribed: every address came out of the")
+        print("tree.  Sections the tree does not state are left commented out rather")
+        print("than guessed -- see docs/PORT-PLAN.md for what each one needs.")
     return 0
 
 
@@ -428,6 +449,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--payload")
     p.add_argument("--bootimg")
     p.add_argument("--shim")
+    p.add_argument("--boardpkg", help="a generated soc.dtsi to verify against the tree")
     p.add_argument("--partition-size", help="the size of the boot partition, e.g. 0x4000000")
     p.add_argument("--extra", nargs="*")
     p.set_defaults(func=cmd_preflight)
@@ -435,6 +457,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("report", help="the whole picture: hardware, boot-args, deltas")
     p.add_argument("dtb", nargs="?", default=DEFAULT_DTB)
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("boardpkg", help="generate a board package for the common kernel")
+    p.add_argument("dtb", nargs="?", default=DEFAULT_DTB)
+    p.add_argument("-o", "--out", required=True,
+                   help="directory to write board.dts, soc.dtsi and README.md into")
+    p.add_argument("-q", "--quiet", action="store_true")
+    p.set_defaults(func=cmd_boardpkg)
 
     p = sub.add_parser("doctor", help="what this host needs")
     p.set_defaults(func=cmd_doctor)

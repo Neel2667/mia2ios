@@ -15,9 +15,9 @@ DTB     ?= tests/fixtures/jasmine_sprout-vendor.dtb
 OUT     ?= out
 MIA     ?= ./mia
 
-.PHONY: all test doctor report shim payload bootimg vm preflight-report check clean
+.PHONY: all test doctor report shim payload bootimg boardpkg vm preflight-report check clean
 
-all: doctor report test shim payload bootimg vm preflight-report
+all: doctor report test shim payload bootimg boardpkg vm preflight-report
 
 test:
 	$(PYTHON) -m unittest discover -s tests -v
@@ -46,6 +46,13 @@ $(OUT)/boot.img: $(OUT)/bootshim.bin
 		--dtb $(DTB) --header-version 2 \
 		--cmdline "debug=0x8 serial=3"
 
+# Generate the board package the common kernel builds from.  Drop the result into
+# arch/arm64/boot/dts/jasmine_sprout/ of oosexgang/hakios-xnu-kernel.
+boardpkg: $(OUT)/jasmine_sprout/soc.dtsi
+
+$(OUT)/jasmine_sprout/soc.dtsi: $(DTB)
+	$(MIA) boardpkg $(DTB) --out $(OUT)/jasmine_sprout
+
 vm:
 	$(MIA) vm --dtb $(DTB) --payload $(OUT)/payload.bin
 
@@ -53,7 +60,8 @@ vm:
 # errors it reports today are real and upstream's to fix (docs/PORT-PLAN.md, M2).
 preflight-report:
 	-$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
-		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin
+		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
+		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi
 
 # The gate: this one fails while there are errors, and it is what has to pass before an
 # image is handed to `fastboot boot`.

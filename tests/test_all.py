@@ -14,8 +14,10 @@ rather than about a synthetic blob.  Two of them are the load-bearing ones:
 """
 
 import os
+import re
 import struct
 import sys
+import tempfile
 import unittest
 import uuid
 
@@ -475,3 +477,74 @@ class PreflightTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# --------------------------------------------------------------------------
+class BoardPackageTest(unittest.TestCase):
+    """The board package the common kernel builds from, generated from the tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        from mia import boardpkg as boardpkg_mod
+        cls.tmp = tempfile.mkdtemp()
+        cls.paths = boardpkg_mod.generate(DTB, cls.tmp)
+        with open(os.path.join(cls.tmp, "soc.dtsi"), encoding="utf-8") as fh:
+            cls.soc = fh.read()
+        with open(os.path.join(cls.tmp, "board.dts"), encoding="utf-8") as fh:
+            cls.board = fh.read()
+        with open(DTB, "rb") as fh:
+            cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_generates_three_files(self):
+        self.assertEqual([os.path.basename(p) for p in self.paths],
+                         ["board.dts", "soc.dtsi", "README.md"])
+
+    def test_gic_redist_is_this_chips_not_the_reference_phones(self):
+        self.assertIn("gic-redist = <0x17b00000>;", self.soc)
+        self.assertNotIn("<0x17a60000>", self.soc)
+
+    def test_platform_values_match_the_tree(self):
+        report = preflight_mod.check_board_package(self.soc, self.hw)
+        self.assertEqual(report.errors, [],
+                         [f.message for f in report.errors])
+        self.assertTrue(any(f.severity == "ok" and "gic-redist" in f.message
+                            for f in report.findings))
+
+    def test_the_reference_value_is_caught(self):
+        """The negative test: a package carrying the reference phone's value fails."""
+        bad = self.soc.replace("gic-redist = <0x17b00000>;",
+                               "gic-redist = <0x17a60000>;")
+        report = preflight_mod.check_board_package(bad, self.hw)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("reference phone" in f.message for f in report.errors))
+
+    def test_io_window_does_not_swallow_the_ram(self):
+        # The first version of this generator produced io-size = 0x100000000, because
+        # the glink transports and the framebuffer report memory addresses, not MMIO.
+        match = re.search(r"io-size\s*=\s*<([^>]+)>", self.soc)
+        self.assertIsNotNone(match)
+        size = int(match.group(1), 0)
+        self.assertLessEqual(size, 0x20000000)
+        self.assertGreaterEqual(size, 0x1000000)
+
+    def test_braces_balance(self):
+        for text in (self.soc, self.board):
+            live = [l for l in text.splitlines() if not l.strip().startswith("//")]
+            self.assertEqual(sum(l.count("{") for l in live),
+                             sum(l.count("}") for l in live))
+
+    def test_unknown_sections_are_commented_not_guessed(self):
+        # The tree does not identify the panel, so display { } must stay commented.
+        self.assertIn("// display {", self.soc)
+        self.assertNotIn("\tdisplay {", self.soc)
+        # Nor does it state the APCS node, so cpufreq { } stays commented.
+        self.assertIn("// cpufreq {", self.soc)
+
+    def test_features_is_empty(self):
+        # No driver has been seen to work on this board, so none may be listed.
+        self.assertIn("features = <>;", self.board)

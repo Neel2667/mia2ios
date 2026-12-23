@@ -73,12 +73,53 @@ Or `make all`, which runs all of it in order.
 | `mia cmdline DTB` | the full kernel command line |
 | `mia dtb DTB` | dump the tree as `.dts`, look at one node, or rewrite it |
 | `mia report DTB` | the whole picture: hardware, boot-args, deltas against the reference phone, what the tree cannot tell you |
+| `mia boardpkg -o DIR` | generate a board package (`board.dts`, `soc.dtsi`, `README.md`) for the common kernel, derived from the tree |
 | `mia payload` | build an XNUP payload (the container the loader reads) |
 | `mia bootimg` | build an Android boot image, header versions 0–4 |
 | `mia inspect FILE` | say what a blob is — boot image, payload, device tree, IMG3/IMG4, Mach-O, GPT — and what is in it |
 | `mia shim` | assemble `vm/shim.S` with Keystone, so no cross toolchain is needed |
 | `mia vm` | boot the shim in the bring-up VM |
 | `mia preflight` | thirty checks on an image before it is handed to `fastboot` |
+
+## What it would take to actually boot iOS on this phone
+
+`mia boardpkg` produces the board package the common kernel builds from. That is the
+piece that was missing for this phone, and it is now written:
+
+```
+$ ./mia boardpkg -o arch/arm64/boot/dts/jasmine_sprout
+```
+
+Every address in it was read out of the phone's own tree, and `mia preflight --boardpkg`
+verifies the generated file against that tree — including that it does **not** carry the
+reference phone's values. It passes:
+
+```
+[ ok ] board package   gic-dist = 0x17a00000, as the tree says
+[ ok ] board package   gic-redist = 0x17b00000, as the tree says
+[ ok ] board package   uart = 0xc170000, as the tree says
+[ ok ] board package   tlmm = 0x3000000, as the tree says
+[ ok ] board package   cores = 0x8, as the tree says
+```
+
+That is as far as this toolchain can go on its own, and it is worth being precise about
+why the rest is not here:
+
+| Needed | Why it is not in this repository |
+|---|---|
+| XNU built for SDM660 | needs the **iPhoneOS SDK** and theos. Proprietary, licensed, not obtainable here. |
+| An iOS userland | needs an **IPSW from Apple**. |
+| A loader for this board | the common repository's loader is an EFI application; this phone has no UEFI for its board, so the shim has to do the loader's UEFI half. |
+| eMMC, A5xx GPU, Synaptics touch, RPM clocks, SPMI buttons | each is a **from-scratch driver** against an XNU tree that cannot be compiled here. |
+| The `PAYLOAD_BASE` fix | upstream's `xnuloader/loader.c` — see `docs/BOOT-CHAIN.md` §3. |
+
+The upstream project's own build documentation says a full boot needs "parts of the team's
+working tree that are not published yet." So this is not a gap that more work in this
+repository closes; it is a gap that needs Apple's SDK, an IPSW, and driver work measured in
+months.
+
+What this repository does is make the part that *is* knowable — the phone's own hardware,
+derived rather than transcribed and checked rather than assumed — ready for that work.
 
 ## Why a VM, when the upstream project already runs in QEMU?
 

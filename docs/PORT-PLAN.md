@@ -58,11 +58,33 @@ Neither is a bug in this toolchain. They are the two things that must be fixed u
 before an image is handed to `fastboot`, and the tool's job is to refuse to be quiet
 about them.
 
-## M3 — the loader (upstream, blocked on M2)
+## M3 — the board package (done, generated)
 
-The XNU loader is an EFI application in the common repository. For this board it has to
-be started by the shim directly, which means the shim has to do the loader's UEFI half:
-find the memory map, find the framebuffer, pass the environment.
+`./mia boardpkg -o arch/arm64/boot/dts/jasmine_sprout/` writes the `board.dts`,
+`soc.dtsi` and `README.md` the common kernel builds from, in the format
+`tools/boards.py new` writes. Every value is read out of the phone's own tree; sections
+the tree does not state are left commented out rather than guessed.
+
+The two values that are wrong for this phone are right in the generated file:
+
+```
+platform {
+	io-base = <0x100000>;          // the span of this phone's peripherals
+	io-size = <0x20000000>;
+	gic-dist = <0x17a00000>;
+	gic-redist = <0x17b00000>;     // NOT the reference phone's 0x17a60000
+	...
+};
+```
+
+**Check:** `./mia preflight --boardpkg <the generated soc.dtsi>` verifies the package
+against the tree and fails if it carries a reference-phone value. It passes.
+
+**Not done:** the loader itself. It is an EFI application in the common repository, and
+this phone has no UEFI for its board, so the shim has to do the loader's UEFI half: find
+the memory map, find the framebuffer, pass the environment.
+
+## M3b — the loader (upstream, blocked on M2)
 
 **Check:** the loader's banner appears on the console, and its platform table says
 `gic_redist = 0x17b00000`.

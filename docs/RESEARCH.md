@@ -134,6 +134,11 @@ Concretely:
 - **`mia payload` / `mia bootimg` / `mia inspect`** build and read the exact container
   formats the ecosystem uses (XNUP, Android boot images v0–v4), plus the Apple formats
   needed to take an IPSW apart (IMG3, IMG4/DER, Mach-O arm64e).
+- **`mia boardpkg`** generates the `board.dts` / `soc.dtsi` / `README.md` package the
+  common kernel builds from, in the format its own `tools/boards.py new` writes. This is
+  the piece that did not exist for this phone. Every value is derived from the tree, and
+  `mia preflight --boardpkg` verifies the generated file against it — including that it
+  does not carry the reference phone's `gic_redist`.
 
 What it does **not** do, and cannot: build XNU (that needs theos and the iPhoneOS SDK),
 or produce an iOS userland (that needs an IPSW from Apple). Those stay with the upstream

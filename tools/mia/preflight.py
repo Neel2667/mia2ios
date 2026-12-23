@@ -14,7 +14,7 @@ not the reference phone" -- where the difference comes from.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .bootimg import BootImage, kernel_is_arm64, shim_target
 from .hwmap import (JASMINE, REFERENCE, HardwareMap, boot_args, cmdline_len, deltas)
@@ -257,6 +257,72 @@ def check_shim(shim: bytes, fd_base: Optional[int] = None, fd_size: Optional[int
     return report
 
 
+def check_board_package(text: str, hw: HardwareMap,
+                        report: Optional[Report] = None) -> Report:
+    """Verify a generated board package against the tree it claims to describe.
+
+    Generating the package is only half the job; the half that matters is proving the
+    generated file does not carry the reference phone's values.  This parses the
+    ``platform { }`` section back out and compares it with the tree, and scans the whole
+    file for the reference phone's addresses.
+    """
+    import re
+    report = report or Report()
+
+    block = re.search(r"\bplatform\s*\{(.*?)\};", text, re.S)
+    if not block:
+        report.add(ERROR, "board package", "no platform { } section in the package")
+        return report
+    # Keys are looked up across the whole file, not just platform { }: tlmm is in
+    # pins { }, smem in ipc { }, and a check that only read one section would report a
+    # correct value as missing.  Comments are stripped first, or a value inside a
+    # commented-out section would be read as if the package set it.
+    live = re.sub(r"//[^\n]*", "", text)
+    values: Dict[str, object] = {}
+    for match in re.finditer(
+            r"([a-z0-9-]+)\s*=\s*(?:<([^>]*)>|\"([^\"]*)\")", live):
+        key, cells, text_value = match.group(1), match.group(2), match.group(3)
+        if key in values:
+            continue
+        if cells is not None:
+            # A cell list: take the first cell, which is how these keys are used.
+            try:
+                values[key] = int(cells.split()[0].strip(), 0)
+            except ValueError:
+                values[key] = cells.strip()
+        else:
+            values[key] = text_value
+
+    def same(name: str, tree_value: Optional[int]) -> None:
+        got = values.get(name)
+        if tree_value is None:
+            return
+        if got == tree_value:
+            report.add(OK, "board package", "%s = %#x, as the tree says" % (name, tree_value))
+        else:
+            report.add(ERROR, "board package",
+                       "%s is %s, the tree says %#x" % (name, got, tree_value))
+
+    same("gic-dist", hw.address("gic"))
+    same("gic-redist", hw.address("gic_redist"))
+    same("uart", hw.address("uart"))
+    same("tlmm", hw.address("tlmm"))
+    if "cores" in values and len(hw.cpus):
+        same("cores", len(hw.cpus))
+
+    # The reference phone's values must not appear anywhere in the file.
+    for label, value in (("gic_redist", REFERENCE["gic_redist"]),
+                         ("spmi_core", REFERENCE["spmi_core"]),
+                         ("smem", REFERENCE["smem"])):
+        if re.search(r"<%s>" % re.escape("%#x" % value), live):
+            report.add(ERROR, "board package",
+                       "the package still carries the reference phone's %s (%#x)"
+                       % (label, value),
+                       "A value copied from the reference phone is the failure mode "
+                       "this package exists to prevent.")
+    return report
+
+
 def check_driver_gaps(hw: HardwareMap, report: Optional[Report] = None) -> Report:
     """What still has no driver, so nobody mistakes a boot for a working phone."""
     report = report or Report()
@@ -272,7 +338,8 @@ def preflight(hw: HardwareMap, payload: Optional[bytes] = None,
               image: Optional[BootImage] = None, shim: Optional[bytes] = None,
               partition_size: Optional[int] = None,
               payload_base: int = PAYLOAD_BASE,
-              extra_cmdline: Optional[List[str]] = None) -> Report:
+              extra_cmdline: Optional[List[str]] = None,
+              board_package: Optional[str] = None) -> Report:
     """Run every check and return one report."""
     report = Report()
     size = len(payload) if payload is not None else 0
@@ -280,6 +347,8 @@ def preflight(hw: HardwareMap, payload: Optional[bytes] = None,
     check_secure_regions(hw, payload_base, size, report)
     check_platform_table(hw, report)
     check_cmdline(hw, extra_cmdline, report=report)
+    if board_package is not None:
+        check_board_package(board_package, hw, report)
     if image is not None:
         check_boot_image(image, partition_size, report)
     if shim is not None:
