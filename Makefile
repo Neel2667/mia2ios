@@ -47,6 +47,7 @@ bootimg: $(OUT)/boot.img
 $(OUT)/boot.img: $(OUT)/bootshim.bin
 	$(MIA) bootimg --out $@ --kernel $(OUT)/bootshim.bin \
 		--dtb $(DTB) --header-version 2 \
+		--base 0x80000000 --page-size 4096 \
 		--cmdline "debug=0x8 serial=3"
 
 # Generate the board package the common kernel builds from.  Drop the result into

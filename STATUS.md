@@ -35,13 +35,30 @@ The Mi A2 in hand is `product=jasmine`, unlocked, `current-slot=a`,
 
 | What | Result |
 | --- | --- |
-| `fastboot boot out/boot.img` | **Succeeded on real hardware.** `Sending 'boot.img' (524 KB) OKAY [0.016s]`, `Booting OKAY [10.342s]`. |
-| What the screen showed | **Stuck on the Android One logo.** Expected at the time: the shim wrote no framebuffer, so there was nothing for it to show. |
+| `fastboot boot out/boot.img`, **header version 0** (empty ramdisk, DTB appended) | **Rejected by ABL.** `Invalid Boot image Header: Bad Buffer Size`. |
+| `fastboot boot out/boot.img`, **header version 2**, old 9-u32 header | `Sending 'boot.img' OKAY [0.016s]`, `Booting OKAY [10.342s]`. Screen: **stuck on the Android One logo.** |
+| `fastboot boot out/boot.img`, **header version 2**, corrected 10-u32 header | `Sending OKAY`, `Booting OKAY [10.343s–10.346s]`. Screen: **stuck on the Android One logo.** |
 
-That run proves the image is accepted and entered by the bootloader. It does **not** prove
-the shim's own code executed — with no framebuffer writes and no UART cable, a shim that
-died on its first instruction looks identical to one that ran to completion. The framebuffer
-work in this milestone exists to close exactly that gap.
+The second and third rows used images carrying **both** `paint_splash()` and a
+`PSCI SYSTEM_RESET` `smc #0` canary — a canary that would reboot the phone if our code ran
+at all. The phone did not reboot.
+
+**So the honest reading is: we have not yet proven ABL jumped to our code.** `Sending
+OKAY` and `Booting OKAY` mean the image was transferred and accepted; they do not mean the
+entry point was reached. Two different images — one with a corrupt header, one correct —
+behaved identically, which is itself informative: it points away from the header layout as
+the cause of the stuck logo and towards something earlier in the handoff.
+
+The header-version-0 rejection is a real finding and is not a bug in this repository's
+writer: AOSP's v0 header has no `dtb_size`/`dtb_addr`, so an appended DTB is not something
+v0 can describe. ABL's `Bad Buffer Size` is it refusing an image whose declared sizes do
+not add up to what it was given.
+
+**Still open, and the thing to solve next:** why the logo stays. Candidates, none of them
+eliminated: ABL not honouring `kernel_addr` and placing the kernel elsewhere; the arm64
+Linux Image `code0` branch not being what ABL expects; the image being entered in a mode
+where `paint_splash()`'s stores never reach the display; or the handoff happening and the
+canary simply not being reached.
 
 ## What is blocking, and who has to unblock it
 
@@ -104,11 +121,11 @@ the VM in these ways, which the code comments and `docs/VM.md` state:
 
 * That this phone can boot iOS. It cannot, for the reasons above.
 * That any driver in the table above exists. None does.
-* That the shim's own code has executed on the phone. The image was **accepted and
-  entered** by the bootloader (`fastboot boot`, `Booting OKAY [10.342s]`), but the screen
-  stayed on the Android One logo and nothing in that run distinguishes "the shim ran and
-  printed nothing" from "the shim died on its first instruction". The framebuffer work in
-  this milestone is what will settle that, and it has **not** been flashed yet.
+* That the shim's own code has executed on the phone. `fastboot boot` reported
+  `Sending OKAY` and `Booting OKAY`, but the screen stayed on the Android One logo, and a
+  `PSCI SYSTEM_RESET` `smc #0` canary in the same image did not reboot the phone. **We have
+  not proven ABL jumped to our code.** See "What has actually run on the phone" for the
+  four runs and what each one does and does not establish.
 * That the framebuffer pixels have appeared on the phone's screen. `paint_splash()` is
   verified in the VM only.
 * That the board package has been built by upstream's `tools/boards.py`. It is written to

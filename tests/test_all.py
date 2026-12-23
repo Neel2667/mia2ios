@@ -13,6 +13,8 @@ rather than about a synthetic blob.  Two of them are the load-bearing ones:
   lives must fault here, because on the phone it would silently corrupt it.
 """
 
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -27,6 +29,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 
 from mia import bootimg as bootimg_mod          # noqa: E402
+from mia import cli as cli_mod                  # noqa: E402
 from mia import fdt as fdt_mod                  # noqa: E402
 from mia import gpt as gpt_mod                  # noqa: E402
 from mia import img4 as img4_mod                # noqa: E402
@@ -245,9 +248,93 @@ class BootImageTest(unittest.TestCase):
                     self.assertEqual(parsed.dtb, b"D" * 128)
                     self.assertEqual(parsed.recovery_dtbo, b"T" * 64)
 
-    def test_reference_layout_is_four_bytes_longer(self):
-        self.assertEqual(bootimg_mod.REFERENCE_V0_HEADER_SIZE
-                         - bootimg_mod.V0_HEADER_SIZE, 4)
+    # ---- the v0-v2 header is AOSP's struct, field by field -------------------
+    # An earlier version of bootimg.py packed nine u32 where AOSP has ten, dropping
+    # second_addr, which shifted every field after second_size four bytes early.  A
+    # bootloader that trusts the header then reads tags_addr as page_size and page_size
+    # as header_version.  These tests pin the offsets against the struct in
+    # system/core/mkbootimg/include/bootimg/bootimg.h.
+
+    def test_v0_header_size_is_1632(self):
+        # 8 + 10*4 + 16 + 512 + 32 + 1024, which is sizeof(boot_img_hdr_v0).
+        self.assertEqual(bootimg_mod.V0_HEADER_SIZE, 1632)
+        self.assertEqual(bootimg_mod.V1_HEADER_SIZE, 1648)
+        self.assertEqual(bootimg_mod.V2_HEADER_SIZE, 1660)
+
+    def test_the_exact_aosp_field_offsets(self):
+        image = bootimg_mod.BootImage(kernel=self.kernel, ramdisk=b"dummy",
+                                      header_version=2, dtb=b"D" * 128,
+                                      recovery_dtbo=b"T" * 64,
+                                      second_addr=0x11223344, tags_addr=0x55667788,
+                                      page_size=4096, os_version=0x99AABBCC)
+        header = image._header_v0(2)
+        import struct
+        self.assertEqual(header[:8], b"ANDROID!")
+        self.assertEqual(struct.unpack_from("<I", header, 8)[0], len(self.kernel))
+        self.assertEqual(struct.unpack_from("<I", header, 16)[0], len(b"dummy"))
+        self.assertEqual(struct.unpack_from("<I", header, 24)[0], 0)
+        # The field that used to be missing.
+        self.assertEqual(struct.unpack_from("<I", header, 28)[0], 0x11223344)
+        self.assertEqual(struct.unpack_from("<I", header, 32)[0], 0x55667788)
+        self.assertEqual(struct.unpack_from("<I", header, 36)[0], 4096)
+        self.assertEqual(struct.unpack_from("<I", header, 40)[0], 2)
+        self.assertEqual(struct.unpack_from("<I", header, 44)[0], 0x99AABBCC)
+        # ...and everything after them, which is what the missing field corrupted.
+        self.assertEqual(struct.unpack_from("<I", header, 1644)[0], 1660)
+        self.assertEqual(struct.unpack_from("<I", header, 1648)[0], 128)
+        self.assertEqual(len(header), 1660)
+
+    def test_header_size_field_is_1648_for_v1_and_1660_for_v2(self):
+        import struct
+        v1 = bootimg_mod.BootImage(kernel=self.kernel, ramdisk=b"d",
+                                   header_version=1)._header_v0(1)
+        self.assertEqual(struct.unpack_from("<I", v1, 1644)[0], 1648)
+        self.assertEqual(len(v1), 1648)
+        v2 = bootimg_mod.BootImage(kernel=self.kernel, ramdisk=b"d",
+                                   header_version=2, dtb=b"D" * 8)._header_v0(2)
+        self.assertEqual(struct.unpack_from("<I", v2, 1644)[0], 1660)
+        self.assertEqual(len(v2), 1660)
+
+    def test_the_sha1_is_aosps_update_sha(self):
+        """id[8] is kernel, ramdisk, second, then dtbo (v1+) and dtb (v2+), each followed
+        by its size as a u32 -- exactly mkbootimg.py's update_sha()."""
+        import hashlib
+        import struct
+        kernel, ramdisk, second = self.kernel, b"dummy", b""
+        dtbo, dtb = b"T" * 64, b"D" * 128
+        image = bootimg_mod.BootImage(kernel=kernel, ramdisk=ramdisk, second=second,
+                                      header_version=2, dtb=dtb, recovery_dtbo=dtbo)
+        header = image._header_v0(2)
+        got = header[576:576 + 32]
+
+        sha = hashlib.sha1()
+        for part in (kernel, ramdisk, second):
+            sha.update(part)
+            sha.update(struct.pack("<I", len(part)))
+        sha.update(dtbo)
+        sha.update(struct.pack("<I", len(dtbo)))
+        sha.update(dtb)
+        sha.update(struct.pack("<I", len(dtb)))
+        # AOSP writes pack('32s', sha.digest()), so the 20-byte digest is zero-padded.
+        self.assertEqual(got, sha.digest().ljust(32, b"\0"))
+
+        # A v0 image must NOT fold in the dtb, or a v0 and a v2 of the same payload
+        # would collide in the digest while describing different images.
+        v0 = bootimg_mod.BootImage(kernel=kernel, ramdisk=ramdisk,
+                                   header_version=0, dtb=dtb)._header_v0(0)
+        self.assertNotEqual(v0[576:576 + 32], got)
+
+    def test_second_addr_survives_a_roundtrip(self):
+        image = bootimg_mod.BootImage(kernel=self.kernel, ramdisk=b"dummy",
+                                      header_version=2, dtb=b"D" * 8,
+                                      second_addr=0x80F00000, tags_addr=0x80000100,
+                                      page_size=4096, os_version=0x01020304)
+        parsed = bootimg_mod.BootImage.parse(image.to_bytes())
+        self.assertEqual(parsed.second_addr, 0x80F00000)
+        self.assertEqual(parsed.tags_addr, 0x80000100)
+        self.assertEqual(parsed.page_size, 4096)
+        self.assertEqual(parsed.os_version, 0x01020304)
+        self.assertEqual(parsed.header_size, 1660)
 
     def test_arm64_detection(self):
         self.assertTrue(bootimg_mod.kernel_is_arm64(self.kernel))
@@ -255,6 +342,62 @@ class BootImageTest(unittest.TestCase):
 
     def test_shim_target(self):
         self.assertEqual(bootimg_mod.shim_target(self.kernel), (0x9FC00000, 0x400000))
+
+
+# --------------------------------------------------------------------------
+class InspectTest(unittest.TestCase):
+    """``mia inspect`` has to recognise the images this project actually produces.
+
+    It used to test ``data[:4] == b"ANDROID!"`` -- four bytes against eight -- which is
+    never true, so a boot image reported itself as "unrecognised" while printing
+    "ANDROID!" as its first bytes.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.path = os.path.join(cls.tmp, "boot.img")
+        image = bootimg_mod.BootImage(kernel=arm64_kernel(), ramdisk=b"dummy",
+                                      header_version=2, dtb=b"D" * 128,
+                                      cmdline="debug=0x8 serial=3", page_size=4096)
+        with open(cls.path, "wb") as fh:
+            fh.write(image.to_bytes())
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _inspect(self, path):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_mod.main(["inspect", path])
+        return rc, buf.getvalue()
+
+    def test_it_recognises_an_android_boot_image(self):
+        rc, out = self._inspect(self.path)
+        self.assertEqual(rc, 0)
+        self.assertIn("Android boot image", out)
+        self.assertNotIn("unrecognised", out)
+
+    def test_it_reports_the_header_and_the_parts(self):
+        _rc, out = self._inspect(self.path)
+        self.assertIn("header version 2", out)
+        self.assertIn("page size 4096", out)
+        self.assertIn("kernel", out)
+        self.assertIn("ramdisk", out)
+        self.assertIn("dtb", out)
+        self.assertIn("cmdline       debug=0x8 serial=3", out)
+
+    def test_it_still_recognises_the_other_kinds(self):
+        # The magic check must not have been widened so far that it swallows anything.
+        for blob, expected in ((b"XNUP" + b"\0" * 64, "XNUP payload"),
+                               (b"\xcf\xfa\xed\xfe" + b"\0" * 64, "Mach-O"),
+                               (b"\x00" * 64, "unrecognised")):
+            path = os.path.join(self.tmp, "blob.bin")
+            with open(path, "wb") as fh:
+                fh.write(blob)
+            _rc, out = self._inspect(path)
+            self.assertIn(expected, out, blob[:8])
 
 
 # --------------------------------------------------------------------------
