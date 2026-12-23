@@ -47,7 +47,7 @@ from ..hwmap import HardwareMap, JASMINE, secure_regions
 class Region:
     base: int
     size: int
-    kind: str          # "ram", "mmio", "secure"
+    kind: str          # "ram", "mmio", "secure", "framebuffer"
     name: str = ""
 
     @property
@@ -60,6 +60,53 @@ class Region:
     def describe(self) -> str:
         return "%-10s %#010x - %#010x  (%#x)  %s" % (
             self.kind, self.base, self.end, self.size, self.name)
+
+
+class Framebuffer:
+    """The splash framebuffer: the one part of this phone a proof-of-life can see.
+
+    ``tests/fixtures/jasmine_sprout-vendor.dtb`` gives it as
+    ``/reserved-memory/splash_region@9d400000`` with ``reg = <0x9d400000 0x02400000>``
+    (36 MiB) and ``label = "cont_splash_mem"``.  The bootloader's own splash already
+    lives there and the display's scanout is already pointed at it, so a write to this
+    region is the one thing on this phone that is visible with no display driver, no
+    framebuffer driver and no UART cable.
+
+    The shim paints ``PAINT_SIZE`` bytes of it.  This model records every write so a
+    test can prove the pixels really landed, that they landed *before* the shim halted,
+    and that nothing was written outside the region the tree reserves.
+    """
+
+    BASE = 0x9D400000
+    SIZE = 0x02400000
+    PAINT_SIZE = 0x00200000
+    PATTERN = 0xFF00FF00
+
+    def __init__(self) -> None:
+        self.writes: List[Tuple[int, int]] = []
+        self.words = 0
+        self.nonzero = 0
+        # A write that lands in the region but outside the band the shim says it paints.
+        self.outside_paint: List[int] = []
+
+    def contains(self, address: int) -> bool:
+        return self.BASE <= address < self.BASE + self.SIZE
+
+    def write(self, address: int, value: int) -> None:
+        self.writes.append((address, value))
+        self.words += 1
+        if value:
+            self.nonzero += 1
+        if not (self.BASE <= address < self.BASE + self.PAINT_SIZE):
+            self.outside_paint.append(address)
+
+    @property
+    def first(self) -> Optional[int]:
+        return self.writes[0][0] if self.writes else None
+
+    @property
+    def last(self) -> Optional[int]:
+        return self.writes[-1][0] if self.writes else None
 
 
 class Console:
@@ -131,6 +178,9 @@ class Console:
         self.cr = 0
         self.dmen = 0
         self.ncf_tx = 0
+        # Test hook: make the status register never report ready, as a UART with no
+        # clock would.  The shim has to survive it.
+        self.stall = False
         # A write to a register this model does not implement, or a write the hardware
         # would not have accepted, is recorded instead of swallowed: a driver that pokes
         # the wrong offset has to be visible in the log, not quietly ignored.
@@ -141,6 +191,11 @@ class Console:
         if off < 0 or off > 0xFFC:
             return None
         if off == self.SR:
+            if self.stall:
+                # A dead UART: the clock the bootloader never enabled, or a FIFO that
+                # never drains.  The shim must not hang on this -- that is what its
+                # bounded poll is for.
+                return 0
             # Always ready and always empty: there is no real FIFO to fill, so the shim's
             # polling loops terminate on their first iteration instead of spinning forever.
             return self.SR_TXRDY | self.SR_TXEMT
@@ -271,6 +326,7 @@ class Machine:
         self.trace = trace
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         self.console = Console()
+        self.framebuffer = Framebuffer()
         self.gic = Gic()
         self.timer = Timer()
         self.faults: List[str] = []
@@ -305,10 +361,21 @@ class Machine:
             self._map(Region(ram_base, low_size, "ram", "RAM below the firmware's block"))
         self.unmapped.append(Region(secure_start, secure_end - secure_start, "secure",
                                     "the secure firmware's memory (deliberately unmapped)"))
+        # The splash framebuffer sits inside the RAM above the firmware's block, so it is
+        # carved out of it: the tree reserves 0x9d400000-0x9f800000, and the shim writes
+        # there.  Keeping it a region of its own is what lets a test tell "the shim
+        # painted the screen" from "the shim wrote some RAM".
+        fb_base = addr("framebuffer", self.Framebuffer_BASE_DEFAULT)
+        fb_end = fb_base + self.Framebuffer_SIZE_DEFAULT
         high_base = secure_end
-        high_size = 0xA0000000 - high_base
-        if high_size > 0:
-            self._map(Region(high_base, high_size, "ram", "RAM above the firmware's block"))
+        if fb_base > high_base:
+            self._map(Region(high_base, fb_base - high_base, "ram",
+                             "RAM above the firmware's block"))
+        self._map(Region(fb_base, fb_end - fb_base, "framebuffer",
+                         "the splash framebuffer (cont_splash_mem)"))
+        if 0xA0000000 > fb_end:
+            self._map(Region(fb_end, 0xA0000000 - fb_end, "ram",
+                             "RAM above the splash framebuffer"))
         self._map(Region(self.PAYLOAD_BASE, 0x01000000, "ram",
                          "the payload window (PAYLOAD_BASE)"))
 
@@ -331,6 +398,8 @@ class Machine:
             self.uc.hook_add(UC_HOOK_CODE, self._on_code)
 
     Console_DR_DEFAULT = 0x0C170000
+    Framebuffer_BASE_DEFAULT = 0x9D400000
+    Framebuffer_SIZE_DEFAULT = 0x02400000
 
     def _map(self, region: Region) -> None:
         if region.size <= 0:
@@ -340,6 +409,9 @@ class Machine:
 
     # ---------------------------------------------------------------- hooks
     def _on_write(self, uc, access, address, size, value, user_data) -> None:
+        if self.framebuffer.contains(address):
+            self.framebuffer.write(address, value)
+            return
         if Console.BASE <= address <= Console.BASE + 0xFFC:
             self.console.write(address, value)
             if self.console.halted:
@@ -419,7 +491,7 @@ class Machine:
             return self.SHIM_BASE
         return self.SHIM_BASE + target[0]
 
-    def run(self, max_instructions: int = 2_000_000,
+    def run(self, max_instructions: int = 16_000_000,
             entry: Optional[int] = None) -> MachineResult:
         start = self.SHIM_BASE if entry is None else entry
         try:

@@ -643,6 +643,82 @@ class VmTest(unittest.TestCase):
         self.assertEqual(text.count("str      w0, [x1]\n"), 1,
                          "the character must not be written at the base address")
 
+    # ---- the splash framebuffer: proof of life without a UART ----------------
+    # The phone's display is the one thing a bring-up can prove with no cable.  The tree
+    # reserves /reserved-memory/splash_region@9d400000, reg = <0x9d400000 0x02400000>,
+    # label "cont_splash_mem"; the shim paints the first 2 MiB of it before it touches
+    # the UART at all.
+
+    def test_the_splash_region_is_a_region_of_its_own(self):
+        from mia.vm.machine import Framebuffer
+        machine = Machine(hw=self.hw)
+        fb = [r for r in machine.regions if r.kind == "framebuffer"]
+        self.assertEqual(len(fb), 1)
+        self.assertEqual(fb[0].base, Framebuffer.BASE)
+        self.assertEqual(fb[0].size, Framebuffer.SIZE)
+        # The secure firmware's block is still unmapped, and still faults.
+        secure = [r for r in machine.unmapped if r.kind == "secure"]
+        self.assertEqual(len(secure), 1)
+        self.assertEqual(secure[0].base, 0x85600000)
+        self.assertEqual(secure[0].end, 0x95000000)
+
+    def test_the_shim_paints_the_splash_framebuffer(self):
+        from mia.vm.machine import Framebuffer
+        machine = Machine(hw=self.hw)
+        machine.load(self.shim, self.dtb, self.payload)
+        result = machine.run()
+        self.assertTrue(result.ok, result.faults)
+        fb = machine.framebuffer
+        self.assertGreater(fb.nonzero, 0, "the shim painted nothing")
+        self.assertEqual(fb.nonzero, fb.words, "every painted word must be non-zero")
+        self.assertEqual(fb.first, Framebuffer.BASE)
+        self.assertEqual(fb.last, Framebuffer.BASE + Framebuffer.PAINT_SIZE - 4)
+        self.assertEqual(fb.outside_paint, [])
+        # The band is exactly PAINT_SIZE bytes, and the region is not overrun.
+        self.assertEqual(fb.last - fb.first + 4, Framebuffer.PAINT_SIZE)
+
+    def test_the_painted_band_is_the_pattern_and_stops_where_it_should(self):
+        machine = Machine(hw=self.hw)
+        machine.load(self.shim, self.dtb, self.payload)
+        machine.run()
+        base = 0x9D400000
+        for offset in (0, 4, 0x1000, 0x100000, 0x1FFFFC):
+            value = int.from_bytes(machine.uc.mem_read(base + offset, 4), "little")
+            self.assertEqual(value, 0xFF00FF00, "offset %#x" % offset)
+        # Nothing past the band: the shim must not run off the end of what it painted.
+        self.assertEqual(
+            int.from_bytes(machine.uc.mem_read(base + 0x200000, 4), "little"), 0)
+        self.assertEqual(
+            int.from_bytes(machine.uc.mem_read(0x9F7FFFFC, 4), "little"), 0)
+
+    def test_no_write_leaves_the_splash_region(self):
+        from mia.vm.machine import Framebuffer
+        machine = Machine(hw=self.hw)
+        machine.load(self.shim, self.dtb, self.payload)
+        result = machine.run()
+        self.assertTrue(result.ok, result.faults)
+        for address, _value in machine.framebuffer.writes:
+            self.assertTrue(Framebuffer.BASE <= address < Framebuffer.BASE + Framebuffer.SIZE,
+                            "write at %#x is outside the reserved region" % address)
+        # And the shim never wrote the secure firmware's block, which would have faulted.
+        self.assertFalse(any("secure firmware" in f for f in result.faults), result.faults)
+
+    def test_the_screen_lights_up_even_with_a_dead_uart(self):
+        """The point of painting first: no UART, no cable, and the screen still proves it ran."""
+        from mia.vm.machine import Framebuffer
+        machine = Machine(hw=self.hw)
+        machine.console.stall = True          # the UART never reports ready
+        machine.load(self.shim, self.dtb, self.payload)
+        result = machine.run()
+        # The shim must not hang: it has to reach its halt line.
+        self.assertTrue(machine.console.halted, "the shim wedged on a dead UART")
+        self.assertEqual(machine.framebuffer.nonzero, Framebuffer.PAINT_SIZE // 4)
+        self.assertGreater(machine.framebuffer.nonzero, 0)
+        # With no console, the handoff cannot be confirmed over the console -- and the
+        # run is honest about that rather than claiming success.
+        self.assertFalse(result.reached_handoff)
+        self.assertFalse(result.ok)
+
     def test_rejects_a_tree_with_a_bad_magic(self):
         machine = Machine(hw=self.hw)
         machine.load(self.shim, b"\0" * len(self.dtb), self.payload)

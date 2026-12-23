@@ -25,13 +25,29 @@
 // one megabyte below the reference phone's redistributors.
 //
 // The VM models the console as the MSM UARTDM the tree actually describes, at mainline
-// Linux's register offsets, and models the GIC's read-only identification registers.
-// What the shim proves is the contract: the tree parses, the payload parses, the
-// interrupt controller is where the platform table says, and the timer runs.  It does
-// not prove the phone boots -- see docs/VM.md for exactly what the VM can and cannot
-// tell you.
+// Linux's register offsets, models the GIC's read-only identification registers, and
+// models the splash framebuffer.  What the shim proves is the contract: the tree parses,
+// the payload parses, the interrupt controller is where the platform table says, and the
+// timer runs.  It does not prove the phone boots -- see docs/VM.md for exactly what the
+// VM can and cannot tell you.
+//
+// WHAT THIS SHIM DOES, IN ORDER:
+//
+//   1. paint_splash()  -- light up the display.  This comes FIRST, before the UART is
+//      touched at all, because on real silicon the UART may be dead (no clock, wrong
+//      pads) and the screen is the only thing that can prove this image ran.  See
+//      paint_splash() below for the region, the size and the cache maintenance.
+//   2. console_init() + the banner, then the device tree, the payload, the GIC and the
+//      timer checks, then halt.
 //
 // WHAT DIFFERS ON REAL SILICON, and has to be written before this runs on the phone:
+//
+//   * The display.  paint_splash() writes the region the bootloader's splash already
+//     occupies, which is why the pixels appear with no display driver here.  It does NOT
+//     program the MDP or the DSI, does not set a panel timing, and does not know the
+//     panel's pixel format -- the tree does not name which of the 28 candidate panels
+//     this phone has.  A solid 32-bit colour is used precisely because it reads the same
+//     in XRGB8888 and RGB888.
 //
 //   * The console is BLSP1 UART2, an MSM UARTDM, and its TX FIFO is at 0x70 rather than
 //     at the base: a character only leaves the chip after SR.TX_READY is seen, NCF_TX
@@ -95,6 +111,24 @@
         .equ CR_RESET_TX, 0x0020          // MSM_UART_CR_CMD_RESET_TX = (2 << 4)
         .equ DMEN_TX_DMA, 0x0001          // UARTDM_DMEN_TX_DM_ENABLE = BIT(0): DMA, not PIO
         .equ UART_HALT,   0x0C170004      // VM-only: writing here stops the machine
+
+        // ---- the display's buffer: the splash framebuffer --------------------
+        // Read from tests/fixtures/jasmine_sprout-vendor.dtb, node
+        // /reserved-memory/splash_region@9d400000:
+        //   reg   = <0x9d400000 0x02400000>   (36 MiB)
+        //   label = "cont_splash_mem"
+        // This is the region the bootloader's own splash already occupies, so the
+        // display's scanout path is already pointed at it: writing here is the one
+        // thing on this phone that is visible with no display driver and no UART.
+        .equ FB_BASE,     0x9D400000      // the splash framebuffer, from the device tree
+        .equ FB_PAINT,    0x00200000      // the 2 MiB this shim paints (a quarter of it)
+        .equ FB_PATTERN,  0xFF00FF00      // bright green, a solid colour in any 32bpp format
+        // POLL_BUDGET is deliberately modest: 16384 iterations is roughly 25 us at 2 GHz,
+        // far more than a FIFO that is already empty needs (TX_READY is asserted by
+        // hardware as soon as there is room), and bounded so a UART with no clock cannot
+        // wedge the shim.  It is not larger because on a phone where the UART really is
+        // dead every character of the log would otherwise pay for the full wait.
+        .equ POLL_BUDGET, 0x00004000      // iterations to wait on the UART before giving up
         .equ GICD_IIDR,  0x17A00004      // GICv3 distributor implementer/identity
         .equ FDT_MAGIC,  0xD00DFEED
         .equ XNUP_MAGIC, 0x50554E58
@@ -125,6 +159,12 @@ _image_base:
 _start:
         mov  x19, x0                      // x19 = device tree
         mov  x20, x1                      // x20 = payload
+
+        // Light up the screen FIRST.  If BLSP1 UART2's clocks or pads are not where the
+        // bootloader left them, putc() would spin on SR.TX_READY and the screen would
+        // still be showing the Android One logo -- indistinguishable from "the image
+        // never ran".  Painting here means the display is proof of life on its own.
+        bl   paint_splash
 
         bl   console_init
 
@@ -227,6 +267,68 @@ halt:
         b    halt
 
 // ---------------------------------------------------------------------------
+// paint_splash -- light up the phone's display
+//
+// WHERE: /reserved-memory/splash_region@9d400000, reg = <0x9d400000 0x02400000> (36 MiB),
+// label "cont_splash_mem".  The bootloader's splash already lives here and the display's
+// scanout is already pointed at it, so a write to this region is the one thing on this
+// phone that is visible without a display driver.
+//
+// HOW MUCH: the first 2 MiB, a quarter of the region and comfortably inside it.  At 1080
+// pixels wide and 4 bytes per pixel that is about 485 rows -- the top band of a 2160-tall
+// panel.  The panel's exact format is NOT known from the tree (the tree does not name
+// which of the 28 candidate panels this phone has; see docs/HARDWARE.md), so a 32-bit
+// pattern is used: it reads as one solid colour whether the scanout is XRGB8888 or RGB888.
+//
+// CACHE MAINTENANCE, and why it is conditional:
+//   The MDP/DSI scanout reads this region through the NoC, not through the CPU's data
+//   cache.  A dirty line left in a write-back cache would therefore never reach the
+//   screen, so the range has to be cleaned to the point of coherency.
+//   `dc cvac` takes a VA and so needs a valid translation -- issuing it with the MMU off
+//   is CONSTRAINED UNPREDICTABLE and can fault.  So it is gated on SCTLR_EL1.M.  When the
+//   MMU is off the region is not cacheable in the first place, and when the MMU is on but
+//   SCTLR_EL1.C is clear the stores are already non-cacheable; in both cases `dsb sy`
+//   alone is sufficient and correct.  `dsb sy` is issued unconditionally, because it only
+//   orders -- it never cleans -- and ordering is always wanted before we hand over.
+paint_splash:
+        stp  x29, x30, [sp, #-16]!
+        mov  x29, sp
+        movz x0, #0x0000
+        movk x0, #0x9D40, lsl #16         // x0 = FB_BASE
+        movz w9, #0xFF00
+        movk w9, #0xFF00, lsl #16         // w9 = 0xFF00FF00
+        movz x10, #0
+        movk x10, #0x8, lsl #16           // x10 = 0x80000 words = 2 MiB
+paint_loop:
+        str  w9, [x0], #4
+        subs x10, x10, #1
+        b.ne paint_loop
+
+        mrs  x9, sctlr_el1
+        tst  x9, #0x1                     // SCTLR_EL1.M: is the MMU on?
+        b.eq paint_order                  // MMU off: nothing cached, ordering is enough
+        tst  x9, #0x4                     // SCTLR_EL1.C: are the caches on?
+        b.eq paint_order                  // MMU on, caches off: stores are already visible
+        // MMU on and caches on: clean the painted range by VA to the point of coherency.
+        mrs  x9, ctr_el0
+        and  x9, x9, #0xF                 // CTR_EL0.DminLine: log2 of the line size, in words
+        mov  x10, #4
+        lsl  x10, x10, x9                 // x10 = the cache line size in bytes
+        movz x0, #0x0000
+        movk x0, #0x9D40, lsl #16         // x0 = FB_BASE
+        movz x11, #0
+        movk x11, #0x9D60, lsl #16        // x11 = FB_BASE + FB_PAINT
+paint_clean:
+        dc   cvac, x0
+        add  x0, x0, x10
+        cmp  x0, x11
+        b.lo paint_clean
+paint_order:
+        dsb  sy
+        ldp  x29, x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
 // console_init -- put the UART into the mode this driver expects
 //
 // This is mainline's own early-console setup for qcom,msm-uartdm, in the same order
@@ -274,22 +376,49 @@ console_init:
 //   4. wait for MSM_UART_SR.TX_EMPTY, so the byte has left the shift register.
 // A byte written at the base address instead is not a character at all -- at 0x0c170000
 // that offset is MSM_UART_MR1, a mode register -- which is the bug this shim used to have.
+//
+// Both waits are BOUNDED (POLL_BUDGET iterations, ~25 us at 2 GHz).  Without the bound,
+// a UART whose core clock the bootloader never enabled would spin here forever and the
+// shim would never reach its handoff -- and on real silicon that looks exactly like "the
+// image did not run".  Giving up on a byte costs one character of a log; hanging costs
+// the whole bring-up.
+//
+// Once a wait has timed out, `console_dead` is set and every later putc() returns at
+// once.  Without that, a dead UART would make the whole log -- a couple of hundred
+// characters -- pay the full poll each time, which is tens of millions of instructions
+// spent printing nothing.  A console that has already failed once is not going to
+// recover during this shim's lifetime.
 putc:
         stp  x29, x30, [sp, #-16]!
         mov  x29, sp
+        adrp x4, console_dead
+        add  x4, x4, :lo12:console_dead
+        ldr  w5, [x4]
+        cbnz w5, putc_done                // already gave up: do not pay for it again
         movz x1, #0x0000
         movk x1, #0x0C17, lsl #16         // x1 = UART_BASE
+        movz x3, #POLL_BUDGET             // x3 = the poll budget
 putc_wait_ready:
         ldr  w2, [x1, #UART_SR]           // MSM_UART_SR (0x08)
         tst  w2, #SR_TXRDY                // TX_READY = BIT(2)
-        b.eq putc_wait_ready
+        b.ne putc_ready
+        subs x3, x3, #1                   // bounded: a dead UART clock must not wedge us
+        b.ne putc_wait_ready
+        mov  w5, #1
+        str  w5, [x4]                     // the console is dead; stop trying
+        b    putc_done
+putc_ready:
         mov  w2, #1
         str  w2, [x1, #UART_NCF_TX]       // UARTDM_NCF_TX (0x40): one character follows
         str  w0, [x1, #UART_TF]           // UARTDM_TF (0x70): the character
+        movz x3, #POLL_BUDGET             // x3 = the poll budget, for the drain wait
 putc_wait_empty:
         ldr  w2, [x1, #UART_SR]
         tst  w2, #SR_TXEMT                // TX_EMPTY = BIT(3): it has left the FIFO
-        b.eq putc_wait_empty
+        b.ne putc_done
+        subs x3, x3, #1                   // bounded, for the same reason
+        b.ne putc_wait_empty
+putc_done:
         ldp  x29, x30, [sp], #16
         ret
 
@@ -342,6 +471,12 @@ hexdigit:
 hexdigit_done:
         mov  w0, w1
         ret
+
+// ---------------------------------------------------------------------------
+// The one piece of writable state the shim keeps.  It lives in the image, which the
+// bootloader loads into RAM, so it is writable -- and it is zero when the image is
+// loaded, which is exactly the "console has not failed yet" state.
+console_dead:   .word 0
 
 // ---------------------------------------------------------------------------
 // The strings the shim prints.  Flat, after the code: Keystone assembles one stream.

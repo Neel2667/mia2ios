@@ -13,7 +13,9 @@ on a Unicorn CPU, against a memory map built from the Mi A2's own device tree.
 |---|---|---|
 | RAM below the firmware | 0x80000000 – 0x85600000 | plain RAM; the shim, the tree and the stack live here |
 | **the secure firmware's memory** | **0x85600000 – 0x95000000** | **deliberately not mapped** |
-| RAM above the firmware | 0x95000000 – 0xa0000000 | plain RAM |
+| RAM above the firmware | 0x95000000 – 0x9d400000 | plain RAM |
+| **the splash framebuffer** | **0x9d400000 – 0x9f800000** | `cont_splash_mem` from `/reserved-memory/splash_region@9d400000`; every write is recorded, so a test can prove the shim painted it |
+| RAM above the splash | 0x9f800000 – 0xa0000000 | plain RAM |
 | the payload window | 0xf0000000 – 0xf1000000 | plain RAM; `PAYLOAD_BASE` |
 | GICD | 0x17a00000 | control and identity registers read-only, the rest zero |
 | GICR | 0x17b00000 | reads return zero |
@@ -62,6 +64,11 @@ The addresses are not QEMU's `virt` machine's. They are the Mi A2's, read out of
   reads the register to prove it is *reachable*, not to calibrate anything.
 - **The GIC's identity value is a GIC-600's.** Real SDM660 silicon reports its own; the
   value here only proves the read path works.
+- **The framebuffer is a model, and a weak one.** The VM records that the shim wrote
+  `0x9d400000`-`0x9d5fffff` with `0xFF00FF00`; it does not model the MDP, the DSI, the
+  panel timing, the pixel format, or whether the scanout is even pointed at that region.
+  On the phone, `paint_splash()` works *because* the bootloader's splash already occupies
+  that region -- it is a proof of life, not a display driver.
 - **The console is a model, but not a PL011.** The device tree describes BLSP1 UART2 as
   `qcom,msm-uartdm-v1.4` at 0x0c170000, so the VM models an MSM UARTDM at mainline
   Linux's register offsets (`SR` 0x08, `CR` 0x10, `DMEN` 0x3C, `NCF_TX` 0x40, `TF` 0x70),
