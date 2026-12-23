@@ -14,6 +14,7 @@ import sys
 from typing import List, Optional
 
 from . import bootimg as bootimg_mod
+from .bootimg import BOOT_MAGIC_SIZE
 from . import fdt as fdt_mod
 from . import gpt as gpt_mod
 from . import img4 as img4_mod
@@ -154,6 +155,19 @@ def cmd_bootimg(args) -> int:
     image = bootimg_mod.BootImage(header_version=args.header_version,
                                   cmdline=args.cmdline or "",
                                   name=args.name or "")
+    if args.page_size:
+        image.page_size = args.page_size
+    if args.base is not None:
+        # Everything is relative to base, as AOSP's mkbootimg has it: kernel_addr,
+        # ramdisk_addr, second_addr, tags_addr, dtb_addr and recovery_dtbo_addr are all
+        # base plus a fixed offset.  Moving base moves all of them together.
+        for attr, offset in (("kernel_addr", bootimg_mod.KERNEL_OFFSET),
+                             ("ramdisk_addr", bootimg_mod.RAMDISK_OFFSET),
+                             ("second_addr", bootimg_mod.SECOND_OFFSET),
+                             ("tags_addr", bootimg_mod.TAGS_OFFSET),
+                             ("dtb_addr", bootimg_mod.DTB_OFFSET),
+                             ("recovery_dtbo_addr", bootimg_mod.RECOVERY_DTBO_OFFSET)):
+            setattr(image, attr, args.base + offset)
     image.kernel = _read(args.kernel) if args.kernel else b""
     # A bootloader may refuse an image with no ramdisk at all, and nothing in this chain
     # reads it, so an absent one becomes the same placeholder the reference packer uses.
@@ -161,8 +175,6 @@ def cmd_bootimg(args) -> int:
     image.dtb = _read(args.dtb) if args.dtb else b""
     image.second = _read(args.second) if args.second else b""
     image.recovery_dtbo = _read(args.recovery_dtbo) if args.recovery_dtbo else b""
-    if args.layout:
-        image.layout = args.layout
     data = image.to_bytes()
     _write(args.out, data)
     print("%s: %d bytes" % (args.out, len(data)))
@@ -174,9 +186,12 @@ def cmd_inspect(args) -> int:
     data = _read(args.file)
     print("%s: %d bytes" % (args.file, len(data)))
     print("  sha256 %s" % __import__("hashlib").sha256(data).hexdigest())
-    if data[:4] == b"ANDROID!":
+    if data[:BOOT_MAGIC_SIZE] == bootimg_mod.MAGIC:
         print("  kind   Android boot image")
-        print(bootimg_mod.BootImage.parse(data).describe())
+        try:
+            print(bootimg_mod.BootImage.parse(data).describe())
+        except ValueError as exc:
+            print("  could not parse: %s" % exc)
         return 0
     if data[:4] == b"XNUP":
         print("  kind   XNUP payload")
@@ -436,8 +451,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cmdline", default="")
     p.add_argument("--name", default="")
     p.add_argument("--header-version", type=int, default=2, choices=(0, 1, 2, 3, 4))
-    p.add_argument("--layout", choices=("aosp", "reference"),
-                   help="'reference' reproduces the reference project's 4-byte-longer header")
+    p.add_argument("--base", type=lambda s: int(s, 0), default=None,
+                   help="physical base address (AOSP's default is 0x10000000; this phone's "
+                        "RAM starts at 0x80000000)")
+    p.add_argument("--page-size", type=lambda s: int(s, 0), default=None,
+                   help="flash page size (AOSP's default is 2048; Qualcomm uses 4096)")
     p.set_defaults(func=cmd_bootimg)
 
     p = sub.add_parser("inspect", help="say what a blob is and what is in it")
