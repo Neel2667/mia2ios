@@ -31,6 +31,7 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 from mia import bootimg as bootimg_mod          # noqa: E402
 from mia import cli as cli_mod                  # noqa: E402
 from mia import fdt as fdt_mod                  # noqa: E402
+from mia import flightlog as flightlog_mod      # noqa: E402
 from mia import gpt as gpt_mod                  # noqa: E402
 from mia import img4 as img4_mod                # noqa: E402
 from mia import macho as macho_mod              # noqa: E402
@@ -121,6 +122,28 @@ class FdtTest(unittest.TestCase):
 
 def cls_magic(blob):
     return struct.unpack(">I", blob[:4])[0]
+
+
+def _stores_to_register(text, register, base_low):
+    """Every bare ``str w?, [<register>]`` that follows a load of that base address.
+
+    A store with no offset is only interesting when the register it stores through was
+    just loaded with an address, and the shim loads addresses as ``movz`` then ``movk``
+    with the high half.  So this looks for ``movk <register>, #<base_low>, lsl #16`` and
+    reports any offsetless store to that register within the next few instructions.
+
+    It is deliberately a few instructions rather than "the next one": the shim loads a
+    constant, then a value, then stores it, and the window has to cover that.
+    """
+    lines = text.splitlines()
+    hits = []
+    for index, line in enumerate(lines):
+        if "movk     %s, #%s, lsl #16" % (register, base_low) not in line:
+            continue
+        for follow in lines[index + 1:index + 7]:
+            if re.match(r"0x[0-9a-f]+  str      w\d, \[%s\]\s*$" % register, follow):
+                hits.append(follow.strip())
+    return hits
 
 
 # --------------------------------------------------------------------------
@@ -1039,10 +1062,31 @@ class VmTest(unittest.TestCase):
         self.assertIn("[x1, #0x70]", text, "the shim must write UARTDM_TF at 0x70")
         self.assertIn("[x1, #0x40]", text, "the shim must write UARTDM_NCF_TX at 0x40")
         self.assertIn("[x1, #8]", text, "the shim must read MSM_UART_SR at 0x08")
-        # The only write with no offset left in the image is the halt word at
-        # 0x0c170004; the character itself must go through the 0x70 FIFO.
-        self.assertEqual(text.count("str      w0, [x1]\n"), 1,
-                         "the character must not be written at the base address")
+        # The only store that can reach the UART base is the halt word at 0x0c170004; the
+        # character itself must go through the 0x70 FIFO.  This follows the register
+        # rather than counting text: the flight recorder stores to data labels with a
+        # bare `str w0, [x2]`, and a text pattern cannot tell that from a UART write.
+        hits = _stores_to_register(text, "x1", "0xc17")
+        self.assertEqual(len(hits), 1, hits)
+        self.assertIn("str      w0, [x1]", hits[0])
+
+    def test_a_store_to_a_data_label_is_not_flagged_as_a_uart_write(self):
+        """The guard above must not fire on the flight recorder's stores to labels.
+
+        The old version of this check counted `str w0, [x1]` in the disassembly, which
+        worked until the shim grew a second bare store -- to a data label, not to the
+        UART.  A test that breaks on correct code is worse than no test, because the next
+        person "fixes" it by weakening the real check.  So the recorder's stores are
+        asserted to be found as pstore stores and NOT as UART stores.
+        """
+        blob = shim_mod.build(SHIM_SRC)
+        text = shim_mod.disassemble(blob)
+        pstore_stores = _stores_to_register(text, "x2", "0xa000")
+        self.assertTrue(pstore_stores,
+                        "the flight record is stored through x2, the pstore base")
+        uart_stores = _stores_to_register(text, "x1", "0xc17")
+        self.assertEqual(len(uart_stores), 1, uart_stores)
+        self.assertNotIn("str      w0, [x2]", uart_stores)
 
     # ---- the splash framebuffer: proof of life without a UART ----------------
     # The phone's display is the one thing a bring-up can prove with no cable.  The tree
@@ -1129,6 +1173,478 @@ class VmTest(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+class FlightLogTest(unittest.TestCase):
+    """The flight record: the one channel a bring-up has without a UART cable.
+
+    The shim writes a 128-byte record into the phone's pstore at 0xa0000000, because that
+    region is plain RAM and survives a warm reset.  These tests pin both halves of the
+    contract -- that the shim writes the fields the parser expects, and that the parser
+    reads what the shim wrote.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.shim = shim_mod.build(SHIM_SRC)
+        with open(DTB, "rb") as fh:
+            cls.dtb = fh.read()
+        cls.hw = build_map(fdt_mod.Fdt.parse(cls.dtb))
+        cls.payload = payload_mod.build(kernel=b"K" * 4096, ramdisk=b"R" * 512,
+                                        cmdline=boot_args(cls.hw)).to_bytes()
+
+    def _boot(self, stall=False):
+        machine = Machine(hw=self.hw)
+        if stall:
+            machine.console.stall = True      # the UART never reports ready
+        machine.load(self.shim, self.dtb, self.payload)
+        result = machine.run()
+        log = flightlog_mod.first(machine.pstore.record(flightlog_mod.SIZE))
+        return machine, result, log
+
+    # ---- the record exists and says what the boot was ----
+    def test_the_shim_writes_a_flight_record(self):
+        machine, result, log = self._boot()
+        self.assertTrue(result.ok, result.faults)
+        self.assertIsNotNone(log, "the shim did not write a record into pstore")
+        self.assertEqual(log.offset, 0)
+        self.assertEqual(log.version, 1)
+
+    def test_the_record_says_it_was_written_twice(self):
+        """Two snapshots, and the second is the one that survives.
+
+        seq 1 is written after the screen is lit and before the console is touched; seq 2
+        after the banner, when console_dead means something.  A record that says seq 1 is
+        a boot that died in between, which is exactly the information a bring-up needs.
+        """
+        _, _, log = self._boot()
+        self.assertEqual(log.seq, 2)
+        self.assertIn("after the banner", log.seq_meaning)
+
+    def test_a_boot_that_dies_after_the_screen_still_leaves_a_record(self):
+        """The reason the record is written twice, rather than once at the end.
+
+        Remove the second snapshot and the record must still be there, saying seq 1 --
+        which tells a reader the boot got as far as painting the screen and never reached
+        the console.  Writing the record only after the checks would leave nothing at all
+        for exactly the boots that failed, which are the ones worth reading.
+        """
+        with open(SHIM_SRC, "r", encoding="utf-8") as fh:
+            source = fh.read()
+        parts = source.split("bl   record_state")
+        self.assertEqual(len(parts), 3, "the shim should call record_state() twice")
+        # Keep the first call, drop the second.  This has to go through `build`, not
+        # `assemble`: the Image header's image_size is a @@name@@ placeholder that build
+        # fills in on a second pass, and assembling the raw source fails on it.
+        tmpdir = tempfile.mkdtemp()
+        try:
+            path = os.path.join(tmpdir, "shim.S")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(parts[0] + "bl   record_state" + parts[1] + parts[2])
+            truncated = shim_mod.build(path)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        machine = Machine(hw=self.hw)
+        machine.load(truncated, self.dtb, self.payload)
+        machine.run()
+        log = flightlog_mod.first(machine.pstore.record(flightlog_mod.SIZE))
+        self.assertIsNotNone(log, "the first snapshot did not survive")
+        self.assertEqual(log.seq, 1)
+        self.assertIn("after the screen", log.seq_meaning)
+
+    def test_the_record_holds_the_arguments_abl_passed(self):
+        _, _, log = self._boot()
+        self.assertEqual(log.x0, Machine.DTB_BASE)
+        self.assertEqual(log.x1, Machine.PAYLOAD_BASE)
+
+    def test_the_record_holds_the_machine_state(self):
+        _, _, log = self._boot()
+        self.assertEqual(log.current_el, 4, "EL1, which is where a bootloader hands over")
+        self.assertEqual(log.el, 1)
+        self.assertNotEqual(log.sctlr_el1, 0, "the MMU state has to be recorded")
+        # Not the phone's 19.2 MHz: `mrs cntfrq_el0` returns whatever the CPU reports, and
+        # in the VM that is Unicorn's 62.5 MHz.  The record is correct either way -- it
+        # records what the register said, which is the point -- but a test that expected
+        # 19.2 MHz here would be asserting a value this code never reads.  On the phone
+        # this field is the real frequency, and that is what makes it worth recording.
+        self.assertEqual(log.cntfrq_el0, 62_500_000)
+
+    def test_the_record_agrees_with_what_the_shim_printed(self):
+        """The record and the banner must read the same register.
+
+        This is the check that ties the two halves together: if the shim recorded one
+        register and printed another, the banner would still look right and the record
+        would be quietly wrong -- which is the failure mode a persistent log is supposed
+        to eliminate.
+        """
+        _, result, log = self._boot()
+        match = re.search(r"cntfrq_el0\s+([0-9a-f]+)", result.console)
+        self.assertIsNotNone(match, result.console)
+        self.assertEqual(log.cntfrq_el0, int(match.group(1), 16))
+
+    def test_the_record_holds_the_distributors_identity(self):
+        from mia.vm.machine import Gic
+        _, _, log = self._boot()
+        self.assertEqual(log.gicd_typer, Gic.TYPER)
+        self.assertEqual(log.gicd_iidr, Gic.IIDR)
+        self.assertNotEqual(log.gicd_typer, log.gicd_iidr,
+                            "two different registers, so two different values")
+        self.assertEqual(log.gic_spis, 1024)
+        self.assertEqual(log.gic_cpus, 8)
+
+    def test_the_record_holds_the_console_status_as_abl_left_it(self):
+        from mia.vm.machine import Console
+        _, _, log = self._boot()
+        self.assertEqual(log.uart_sr, Console.SR_TXRDY | Console.SR_TXEMT)
+        self.assertTrue(log.uart_ready)
+        self.assertTrue(log.uart_empty)
+
+    def test_a_working_console_is_recorded_as_not_dead(self):
+        _, _, log = self._boot()
+        self.assertEqual(log.console_dead, 0)
+
+    def test_the_record_holds_the_device_tree_magic(self):
+        _, _, log = self._boot()
+        # The shim stores the raw little-endian load, so a valid tree reads 0xedfe0dd0
+        # here and 0xd00dfeed after the byte swap.  Both are reported, because a reader
+        # should not have to do the swap in their head to decide whether the pointer was
+        # good.
+        self.assertEqual(log.dtb_magic, 0xEDFE0DD0)
+        self.assertEqual(log.dtb_magic_swapped, 0xD00DFEED)
+        self.assertTrue(log.dtb_ok)
+
+    # ---- the case the feature exists for ----
+    def test_a_dead_uart_is_recorded_and_the_screen_still_paints(self):
+        """No console, no cable -- and the record still says what went wrong.
+
+        This is the whole point of the flight log.  A dead UART used to be invisible: the
+        shim reached its handoff, the bounded poll gave up, and nothing anywhere said so.
+        Now console_dead is 1 in the record, and the green bar is still on the screen
+        because painting comes first.
+        """
+        from mia.vm.machine import Framebuffer
+        machine, result, log = self._boot(stall=True)
+        self.assertIsNotNone(log)
+        self.assertEqual(log.console_dead, 1)
+        # The screen is unaffected: paint_splash() runs before the UART is touched.
+        self.assertEqual(machine.framebuffer.nonzero, Framebuffer.PAINT_SIZE // 4)
+        self.assertEqual(machine.framebuffer.first, Framebuffer.BASE)
+        self.assertEqual(machine.framebuffer.last, Framebuffer.BASE +
+                         Framebuffer.PAINT_SIZE - 4)
+        # And the shim still halts instead of wedging on the dead UART.
+        self.assertTrue(machine.console.halted, "the shim wedged on a dead UART")
+        self.assertFalse(result.ok, "a dead console cannot confirm its own handoff")
+
+    # ---- the region itself ----
+    def test_the_pstore_region_is_mapped_and_the_secure_block_is_not(self):
+        machine = Machine(hw=self.hw)
+        pstore = [r for r in machine.regions if r.kind == "pstore"]
+        self.assertEqual(len(pstore), 1)
+        self.assertEqual(pstore[0].base, 0xA0000000)
+        self.assertEqual(pstore[0].size, 0x00400000)
+        # Adding pstore must not have loosened the carve-out: 0x85600000-0x95000000 is
+        # still strictly unmapped, and the pstore region is nowhere near it.
+        secure = [r for r in machine.unmapped if r.kind == "secure"]
+        self.assertEqual(len(secure), 1)
+        self.assertEqual(secure[0].base, 0x85600000)
+        self.assertEqual(secure[0].end, 0x95000000)
+        self.assertNotEqual(pstore[0].base, secure[0].base)
+
+    def test_the_pstore_region_is_from_the_live_tree(self):
+        """0xa0000000 of 4 MiB is what the phone's own tree says, not a guess."""
+        self.assertEqual(JASMINE["live_reserved"]["pstore_reserve_mem_region"],
+                         (0xA0000000, 0x00400000))
+        self.assertEqual(JASMINE["fixture_reserved"]["pstore_reserve_mem_region"],
+                         (0xA0000000, 0x00400000))
+
+    def test_the_shim_writes_nothing_into_the_secure_block(self):
+        machine, result, _ = self._boot()
+        self.assertTrue(result.ok, result.faults)
+        self.assertFalse(any("secure firmware" in f for f in result.faults), result.faults)
+
+
+# --------------------------------------------------------------------------
+class GicOffsetTest(unittest.TestCase):
+    """GICD_TYPER is at 0x0004 and GICD_IIDR is at 0x0008.  Not the other way round.
+
+    This file used to define GICD_IIDR as 0x17A00004 in vm/shim.S, and the VM answered
+    0x17A00004 with the IIDR.  The two agreed with each other and both disagreed with the
+    chip, so every test passed while the shim printed GICD_TYPER under the label "gic
+    iidr".  The offsets come from mainline include/linux/irqchip/arm-gic-v3.h
+    (torvalds/linux master, sha ea5fd2374ebe022e93b0be5741a8f3c88385c82b).
+    """
+
+    def test_the_model_answers_each_register_at_its_own_offset(self):
+        from mia.vm.machine import Gic
+        gic = Gic()
+        self.assertEqual(gic.read(Gic.DIST + 0x00, 4), Gic.CTLR)
+        self.assertEqual(gic.read(Gic.DIST + 0x04, 4), Gic.TYPER)
+        self.assertEqual(gic.read(Gic.DIST + 0x08, 4), Gic.IIDR)
+
+    def test_the_iidr_is_not_at_the_typer_offset(self):
+        from mia.vm.machine import Gic
+        gic = Gic()
+        self.assertNotEqual(gic.read(Gic.DIST + 0x04, 4), Gic.IIDR,
+                            "0x0004 is GICD_TYPER; reading the IIDR there was the bug")
+        self.assertNotEqual(gic.read(Gic.DIST + 0x08, 4), Gic.TYPER)
+
+    def test_the_typer_value_describes_this_phone(self):
+        from mia.vm.machine import Gic
+        # bits [4:0] are ITLinesNumber -- (SPI count / 32) - 1 -- and bits [9:5] are
+        # CPUNumber, the number of redistributors minus one.  This phone has 8 cores.
+        self.assertEqual((Gic.TYPER & 0x1F) + 1, 32)
+        self.assertEqual(((Gic.TYPER >> 5) & 0x1F) + 1, 8)
+
+    def test_the_shim_addresses_both_registers(self):
+        """The shim must load 0x...04 for TYPER and 0x...08 for IIDR."""
+        blob = shim_mod.build(SHIM_SRC)
+        lines = shim_mod.disassemble(blob).splitlines()
+
+        def loads(base):
+            """True when a `mov x1, #base` is immediately followed by the 0x17a0 high."""
+            return any("mov      x1, #%d" % base in lines[i] and
+                       "movk     x1, #0x17a0, lsl #16" in lines[i + 1]
+                       for i in range(len(lines) - 1))
+
+        self.assertTrue(loads(4), "GICD_TYPER at 0x0004")
+        self.assertTrue(loads(8), "GICD_IIDR at 0x0008")
+
+
+# --------------------------------------------------------------------------
+class FlightLogParserTest(unittest.TestCase):
+    """The parser is the other half of the contract, so it is tested on its own.
+
+    A record pulled off a phone is bytes; everything the parser does to them is a chance
+    to be wrong in a way that looks plausible.  These tests use hand-built records so the
+    field values are known exactly, which a run through the VM cannot give.
+    """
+
+    @staticmethod
+    def _pack(**fields):
+        blob = bytearray(flightlog_mod.SIZE)
+        blob[0:8] = flightlog_mod.MAGIC
+        values = dict(version=1, seq=2, x0=0x84100000, x1=0xF0000000,
+                      current_el=4, sctlr_el1=0x508C8000, cntfrq_el0=62_500_000,
+                      gicd_typer=0xFF, gicd_iidr=0x0102043B, uart_sr=0x0C,
+                      console_dead=0, dtb_magic=0xEDFE0DD0)
+        values.update(fields)
+        for name, offset, _desc in flightlog_mod.FIELDS:
+            struct.pack_into("<Q", blob, offset, values[name])
+        return bytes(blob)
+
+    def test_round_trips_every_field(self):
+        log = flightlog_mod.parse(self._pack())
+        self.assertEqual(log.offset, 0)
+        self.assertEqual(log.version, 1)
+        self.assertEqual(log.seq, 2)
+        self.assertEqual(log.x0, 0x84100000)
+        self.assertEqual(log.x1, 0xF0000000)
+        self.assertEqual(log.current_el, 4)
+        self.assertEqual(log.sctlr_el1, 0x508C8000)
+        self.assertEqual(log.cntfrq_el0, 62_500_000)
+        self.assertEqual(log.gicd_typer, 0xFF)
+        self.assertEqual(log.gicd_iidr, 0x0102043B)
+        self.assertEqual(log.uart_sr, 0x0C)
+        self.assertEqual(log.console_dead, 0)
+        self.assertEqual(log.dtb_magic, 0xEDFE0DD0)
+
+    def test_the_layout_has_no_overlapping_fields(self):
+        offsets = sorted(offset for _name, offset, _desc in flightlog_mod.FIELDS)
+        self.assertEqual(len(offsets), len(set(offsets)))
+        self.assertGreaterEqual(offsets[0], 8, "the magic occupies 0x00..0x07")
+        # dtb_magic is the last field, at 0x60, so it ends at 0x68 and 0x68..0x7f is the
+        # reserved tail that keeps a v2 layout from having to move anything.
+        self.assertEqual(offsets[-1], 0x60)
+        self.assertEqual(offsets[-1] + 8, 0x68)
+
+    def test_rejects_a_blob_without_the_magic(self):
+        with self.assertRaises(flightlog_mod.FlightLogError):
+            flightlog_mod.parse(b"\0" * flightlog_mod.SIZE)
+
+    def test_rejects_a_truncated_record(self):
+        with self.assertRaises(flightlog_mod.FlightLogError):
+            flightlog_mod.parse(self._pack()[:flightlog_mod.SIZE - 1])
+
+    def test_rejects_a_negative_offset(self):
+        with self.assertRaises(flightlog_mod.FlightLogError):
+            flightlog_mod.parse(self._pack(), -1)
+
+    def test_finds_a_record_inside_a_larger_dump(self):
+        """A dump of the 4 MiB region is not the 128-byte record, and must still work."""
+        record = self._pack()
+        dump = b"\x00" * 0x1000 + record + b"\x00" * 0x2000
+        found = flightlog_mod.scan(dump)
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0].offset, 0x1000)
+        self.assertEqual(found[0].x0, 0x84100000)
+
+    def test_returns_nothing_for_a_dump_with_no_record(self):
+        self.assertEqual(flightlog_mod.scan(b"\0" * 4096), [])
+        self.assertIsNone(flightlog_mod.first(b"\0" * 4096))
+
+    def test_reports_an_unknown_version_instead_of_hiding_it(self):
+        """A newer record still decodes; pretending it does not exist would be worse."""
+        log = flightlog_mod.parse(self._pack(version=2))
+        self.assertEqual(log.version, 2)
+        self.assertIn("this tool decodes version 1", log.describe())
+
+    def test_decodes_the_device_tree_magic_in_both_orders(self):
+        log = flightlog_mod.parse(self._pack())
+        self.assertEqual(log.dtb_magic_swapped, 0xD00DFEED)
+        self.assertTrue(log.dtb_ok)
+        self.assertIn("a valid FDT", log.describe())
+
+    def test_reports_a_bad_device_tree_pointer_as_bad(self):
+        log = flightlog_mod.parse(self._pack(dtb_magic=0xDEADBEEF))
+        self.assertFalse(log.dtb_ok)
+        self.assertIn("NOT an FDT magic", log.describe())
+
+    def test_reports_a_null_device_tree_pointer_as_null(self):
+        log = flightlog_mod.parse(self._pack(x0=0, dtb_magic=0))
+        self.assertEqual(log.dtb_magic, 0)
+        self.assertIn("x0 was 0", log.describe())
+
+    def test_decodes_the_console_status_bits(self):
+        log = flightlog_mod.parse(self._pack(uart_sr=0x0C))
+        self.assertTrue(log.uart_ready)
+        self.assertTrue(log.uart_empty)
+        log = flightlog_mod.parse(self._pack(uart_sr=0x00))
+        self.assertFalse(log.uart_ready)
+        self.assertFalse(log.uart_empty)
+        self.assertIn("TX_READY clear", log.describe())
+
+    def test_decodes_the_exception_level(self):
+        for el, raw in ((0, 0), (1, 4), (2, 8), (3, 12)):
+            log = flightlog_mod.parse(self._pack(current_el=raw))
+            self.assertEqual(log.el, el)
+            self.assertIn("EL%d" % el, log.describe())
+
+    def test_decodes_the_distributor_type(self):
+        log = flightlog_mod.parse(self._pack(gicd_typer=0x1FF))
+        self.assertEqual(log.gic_spis, 1024)
+        self.assertEqual(log.gic_cpus, 16)
+        self.assertIn("1024 SPIs", log.describe())
+
+    def test_a_dead_console_is_said_so_in_words(self):
+        log = flightlog_mod.parse(self._pack(console_dead=1))
+        self.assertEqual(log.console_dead, 1)
+        self.assertIn("never became ready", log.describe())
+
+    def test_the_description_warns_that_the_record_may_be_stale(self):
+        """The caveat matters more than any field: pstore outlives the boot that wrote it."""
+        described = flightlog_mod.parse(self._pack()).describe()
+        self.assertIn("PREVIOUS boot's record", described)
+        self.assertIn("warm reset", described)
+
+    def test_the_cli_decodes_a_dump(self):
+        path = os.path.join(tempfile.mkdtemp(), "pstore.bin")
+        try:
+            with open(path, "wb") as fh:
+                fh.write(self._pack())
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_mod.main(["flightlog", path])
+            self.assertEqual(rc, 0)
+            self.assertIn("flight record at offset", buf.getvalue())
+            self.assertIn("0x84100000", buf.getvalue())
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    def test_the_cli_says_so_when_there_is_no_record(self):
+        path = os.path.join(tempfile.mkdtemp(), "junk.bin")
+        try:
+            with open(path, "wb") as fh:
+                fh.write(b"not a flight record at all")
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                rc = cli_mod.main(["flightlog", path])
+            self.assertEqual(rc, 1)
+            self.assertIn("no flight record", buf.getvalue())
+        finally:
+            shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+
+# --------------------------------------------------------------------------
+class FlightLogPreflightTest(unittest.TestCase):
+    """The gate that stops the shim and the parser drifting apart.
+
+    Two files have to agree -- ``vm/shim.S`` writes the record, ``tools/mia/flightlog.py``
+    reads it -- and nothing in the build connects them.  The GIC offset bug was exactly
+    this shape: two files agreeing with each other and disagreeing with the chip, which no
+    test could catch.  These tests check the gate catches the drift it exists for.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        with open(DTB, "rb") as fh:
+            cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        with open(SHIM_SRC, "r", encoding="utf-8") as fh:
+            cls.source = fh.read()
+        cls.shim = shim_mod.build(SHIM_SRC)
+        cls.tmp = tempfile.mkdtemp()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _source_with(self, old, new):
+        """A copy of the shim source with one constant changed, on disk."""
+        self.assertIn(old, self.source)
+        path = os.path.join(self.tmp, "shim-%d.S" % len(old))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(self.source.replace(old, new, 1))
+        return path
+
+    def _check(self, shim=None, source_path=None):
+        return preflight_mod.check_flight_log(shim or self.shim, self.hw,
+                                              source_path=source_path)
+
+    def test_the_real_shim_passes(self):
+        report = self._check()
+        self.assertTrue(report.ok, report.findings)
+        messages = [f.message for f in report.findings if f.area == "flight log"]
+        self.assertEqual(len(messages), 4, messages)
+        self.assertTrue(all(f.severity == preflight_mod.OK for f in report.findings
+                            if f.area == "flight log"), messages)
+
+    def test_a_shim_writing_to_the_wrong_address_is_an_error(self):
+        """The record would land in ordinary RAM and vanish on the next boot."""
+        path = self._source_with(".equ LOG_BASE,   0xA0000000",
+                                 ".equ LOG_BASE,   0xB0000000")
+        report = self._check(source_path=path)
+        self.assertFalse(report.ok)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR
+                            and "LOG_BASE" in f.message for f in report.findings),
+                        report.findings)
+
+    def test_a_record_size_the_parser_does_not_expect_is_an_error(self):
+        """The parser would read the tail of one record as the head of the next."""
+        path = self._source_with(".equ LOG_SIZE,   0x00000080",
+                                 ".equ LOG_SIZE,   0x00000100")
+        report = self._check(source_path=path)
+        self.assertFalse(report.ok)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR
+                            and "LOG_SIZE" in f.message for f in report.findings),
+                        report.findings)
+
+    def test_a_shim_that_never_writes_the_record_is_reported(self):
+        """A shim without record_state() still boots, so this is a note, not an error."""
+        plain = shim_mod.assemble("""
+                movz x1, #0x0004
+                movk x1, #0x0C17, lsl #16
+                str  w0, [x1]
+        """)
+        report = self._check(shim=plain)
+        self.assertTrue(any("never forms the pstore address" in f.message
+                            for f in report.findings), report.findings)
+        self.assertFalse(report.ok)
+
+    def test_an_unreadable_source_is_a_note_not_a_crash(self):
+        report = self._check(source_path=os.path.join(self.tmp, "no-such-file.S"))
+        self.assertTrue(any(f.severity == preflight_mod.NOTE
+                            and "not readable" in f.message for f in report.findings),
+                        report.findings)
+
+
 class PreflightTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

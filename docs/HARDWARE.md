@@ -155,6 +155,12 @@ Three numbers for one node. Nothing in this repository writes to it, so nothing
 here depends on which is right -- but a driver that did would have to ask the
 phone.
 
+`pstore_reserve_mem_region` is the one node here that this repository *uses*. It is
+plain RAM, so it survives a warm reset, which makes it the only place a bring-up
+can leave data for the next boot to read without a UART cable. `vm/shim.S` writes
+a 128-byte flight record at `0xa0000000` and `mia flightlog` decodes it -- see
+`docs/VM.md`.
+
 ### /proc/cmdline
 
 ```

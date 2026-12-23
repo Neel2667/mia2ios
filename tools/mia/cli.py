@@ -17,6 +17,7 @@ from typing import List, Optional
 from . import bootimg as bootimg_mod
 from .bootimg import BOOT_MAGIC_SIZE
 from . import fdt as fdt_mod
+from . import flightlog as flightlog_mod
 from . import gpt as gpt_mod
 from . import img4 as img4_mod
 from . import macho as macho_mod
@@ -301,8 +302,42 @@ def cmd_vm(args) -> int:
     print("vm: %s (%d bytes of shim, %d bytes of payload)"
           % ("shim reached its handoff" if result.ok else "shim did NOT reach its handoff",
              len(shim), len(payload)))
+    if args.flightlog:
+        # What the shim would have left in the phone's pstore.  Seeing it here is the
+        # point of the whole feature: this is the record that survives a warm reboot.
+        print()
+        log = flightlog_mod.first(machine.pstore.record(flightlog_mod.SIZE))
+        if log is None:
+            print("flightlog: the shim did not write a record")
+        else:
+            print(log.describe())
     if not result.ok:
         return 1
+    return 0
+
+
+def cmd_flightlog(args) -> int:
+    """Decode the flight record the shim left in the phone's pstore.
+
+    The bytes come from the phone, not from here -- getting them off the device is a
+    separate step (a dump of the pstore region), and this command is honest about that by
+    only ever decoding what it is given.  What it is given can be the whole 4 MiB region
+    or just the 128-byte record: the search is for the magic, not for a position.
+    """
+    try:
+        blob = _read(args.file)
+    except OSError as exc:
+        print("mia: %s" % exc, file=sys.stderr)
+        return 1
+    logs = flightlog_mod.scan(blob)
+    if not logs:
+        print("no flight record in %s: the magic %r is not there"
+              % (args.file, flightlog_mod.MAGIC), file=sys.stderr)
+        return 1
+    for index, log in enumerate(logs):
+        if index:
+            print()
+        print(log.describe())
     return 0
 
 
@@ -512,7 +547,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shim-src", default=shim_mod.DEFAULT_SRC)
     p.add_argument("--memory-map", action="store_true")
     p.add_argument("--trace", action="store_true")
+    p.add_argument("--flightlog", action="store_true",
+                   help="also decode the flight record the shim left in pstore")
     p.set_defaults(func=cmd_vm)
+
+    p = sub.add_parser("flightlog",
+                       help="decode the flight record the shim left in the phone's pstore")
+    p.add_argument("file",
+                   help="a dump of the pstore region (0xa0000000, 4 MiB) or of the record "
+                        "itself; the magic is searched for, so the offset does not matter")
+    p.set_defaults(func=cmd_flightlog)
 
     p = sub.add_parser("preflight", help="check an image before it goes near the phone")
     p.add_argument("--dtb", default=DEFAULT_DTB)

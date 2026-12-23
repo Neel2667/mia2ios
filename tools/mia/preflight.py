@@ -509,6 +509,93 @@ def check_shim(shim: bytes, fd_base: Optional[int] = None, fd_size: Optional[int
     return report
 
 
+def check_flight_log(shim: bytes, hw: HardwareMap,
+                     source_path: Optional[str] = None,
+                     report: Optional[Report] = None) -> Report:
+    """Does the shim's flight record agree with the phone's pstore and with the parser?
+
+    The record is written into 0xa0000000 by ``vm/shim.S`` and decoded by
+    ``tools/mia/flightlog.py``, and nothing in the build connects the two.  That is the
+    same shape as the GIC offset bug this repository already shipped: two files that
+    agree with each other and disagree with the chip, which no test can catch because the
+    test only ever exercises the two files.  This check compares both against the tree,
+    which is the one source neither of them can talk its way around.
+    """
+    import re
+
+    from . import flightlog as flightlog_mod
+    from .shim import DEFAULT_SRC, disassemble
+
+    report = report or Report()
+
+    region = JASMINE["live_reserved"].get("pstore_reserve_mem_region")
+    if region is None:
+        report.add(ERROR, "flight log",
+                   "the live tree does not name a pstore region, so there is nowhere "
+                   "for the record to go")
+        return report
+    pstore_base, pstore_size = region
+
+    # 1. The shim's own constants, read out of its source, against the tree.
+    path = source_path or DEFAULT_SRC
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            source = fh.read()
+    except OSError:
+        source = None
+    if source is None:
+        report.add(NOTE, "flight log",
+                   "the shim source is not readable at %s, so its constants were not "
+                   "compared with the tree" % path)
+    else:
+        constants: Dict[str, int] = {}
+        for match in re.finditer(r"^\s*\.equ\s+(\w+)\s*,\s*(0x[0-9A-Fa-f]+)", source, re.M):
+            constants[match.group(1)] = int(match.group(2), 16)
+        for name, expected, what in (
+                ("LOG_BASE", pstore_base, "the pstore base"),
+                ("LOG_SIZE", flightlog_mod.SIZE, "the parser's record size")):
+            got = constants.get(name)
+            if got is None:
+                report.add(ERROR, "flight log", "the shim source has no .equ %s" % name)
+            elif got != expected:
+                report.add(ERROR, "flight log",
+                           "the shim's %s is %#x, %s is %#x" % (name, got, what, expected),
+                           "The record would be written where the phone's pstore is not, "
+                           "or would be read back with the wrong size.  Both are silent "
+                           "failures: the boot still works, and the log is just wrong.")
+            else:
+                report.add(OK, "flight log", "%s = %#x, as the tree and the parser agree"
+                           % (name, got))
+
+    # 2. The assembled shim really forms that address, and really writes the magic.
+    text = disassemble(shim)
+    if not re.search(r"movk\s+\w+, #0xa000, lsl #16", text):
+        report.add(ERROR, "flight log",
+                   "the assembled shim never forms the pstore address %#x" % pstore_base,
+                   "Without it the record is never written, and a bring-up that expects "
+                   "to read one back will read the previous boot's bytes and believe them.")
+    else:
+        report.add(OK, "flight log", "the assembled shim forms %#x" % pstore_base)
+
+    immediates = [0x494D, 0x3241, 0x4F4C, 0x0047]      # "MIA2" then "LOG\0"
+    # The disassembler strips leading zeros from an immediate, so #0x0047 renders as
+    # #0x47 -- the format has to be the one the disassembler uses, not the one the source
+    # uses, or this check reports a record that is sitting right there in the image.
+    missing = [value for value in immediates
+               if ("#0x%x" % value).lower() not in text.lower()]
+    if missing:
+        report.add(NOTE, "flight log",
+                   "the assembled shim does not contain the record magic %r (missing %s)"
+                   % (flightlog_mod.MAGIC,
+                      ", ".join("%#x" % value for value in missing)),
+                   "A shim built without record_state() still boots, so this is a note "
+                   "and not an error -- but the phone will have no log to read.")
+    else:
+        report.add(OK, "flight log",
+                   "the assembled shim writes the magic %r" % flightlog_mod.MAGIC)
+    return report
+
+
 def check_board_package(text: str, hw: HardwareMap,
                         report: Optional[Report] = None) -> Report:
     """Verify a generated board package against the tree it claims to describe.
@@ -617,5 +704,6 @@ def preflight(hw: HardwareMap, payload: Optional[bytes] = None,
         check_boot_image(image, partition_size, report)
     if shim is not None:
         check_shim(shim, report=report)
+        check_flight_log(shim, hw, report=report)
     check_driver_gaps(hw, report)
     return report
