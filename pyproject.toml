@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mia2ios"
+version = "0.1.0"
+description = "Bring-up toolchain for running XNU (and so iOS) on the Xiaomi Mi A2, jasmine_sprout, SDM660"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+    "unicorn>=2.0",
+    "keystone-engine>=0.9",
+    "capstone>=5.0",
+]
+
+[project.scripts]
+mia = "mia.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "tools" }
+
+[tool.setuptools.packages.find]
+where = ["tools"]

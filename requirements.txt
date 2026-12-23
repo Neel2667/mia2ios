@@ -1,0 +1,12 @@
+# The toolchain needs three packages, all of them CPU/assembly libraries rather than
+# application dependencies.  Nothing here is required to *read* a device tree or an
+# image; only the VM and the shim assembler need them.
+#
+#   unicorn       -- the VM's CPU (real AArch64 emulation)
+#   keystone-engine -- assembling vm/shim.S, so no cross toolchain is needed
+#   capstone      -- disassembling what was built, to check it
+#
+# Install with:  pip install -r requirements.txt
+unicorn>=2.0
+keystone-engine>=0.9
+capstone>=5.0

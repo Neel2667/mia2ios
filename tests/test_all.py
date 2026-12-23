@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Tests for the mia toolchain.
+
+Run with ``python3 -m unittest discover -s tests`` or ``make test``.
+
+The fixture is the Mi A2's own device tree, so the assertions are about the real phone
+rather than about a synthetic blob.  Two of them are the load-bearing ones:
+
+* ``test_soc_args_match_the_reference_project`` -- the nine values this tool derives from
+  the tree must equal the reference project's ``soc.args`` for this phone.  That equality
+  is the only evidence anyone has that the reader is right without the phone in hand.
+* ``test_vm_faults_on_the_secure_firmware_memory`` -- a shim that writes where the modem
+  lives must fault here, because on the phone it would silently corrupt it.
+"""
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+from mia import bootimg as bootimg_mod          # noqa: E402
+from mia import fdt as fdt_mod                  # noqa: E402
+from mia import gpt as gpt_mod                  # noqa: E402
+from mia import img4 as img4_mod                # noqa: E402
+from mia import macho as macho_mod              # noqa: E402
+from mia import payload as payload_mod          # noqa: E402
+from mia import preflight as preflight_mod      # noqa: E402
+from mia.preflight import Report                 # noqa: E402
+from mia import shim as shim_mod                # noqa: E402
+from mia.hwmap import (JASMINE, REFERENCE, boot_args, build_map,  # noqa: E402
+                       deltas, secure_regions)
+from mia.vm.machine import Machine              # noqa: E402
+
+DTB = os.path.join(REPO, "tests", "fixtures", "jasmine_sprout-vendor.dtb")
+SHIM_SRC = os.path.join(REPO, "vm", "shim.S")
+
+# The reference project's soc.args for this phone, as published in
+# zeroproj/hakios-jasmine_sprout.
+REFERENCE_SOC_ARGS = {
+    "soc_ipa_base": 0x147C0000,
+    "soc_gsi_base": 0x14784000,
+    "soc_smem": 0x86000000,
+    "soc_mpss_mem": 0x8AC00000,
+    "soc_rsc": 0x778000,
+    "soc_apps_smmu": 0x5040000,
+    "soc_imem": 0x14600000,
+    "soc_ipa_stream": 0x19C0,
+    "soc_ipa_stream_uc": 0x19C2,
+}
+
+
+def arm64_kernel(size=64, text_offset=0x9FC00000, image_size=0x400000):
+    """A blob that carries the arm64 Linux image magic at offset 56."""
+    data = bytearray(size)
+    data[56:60] = b"ARMd"
+    struct.pack_into("<QQ", data, 8, text_offset, image_size)
+    return bytes(data)
+
+
+# --------------------------------------------------------------------------
+class FdtTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(DTB, "rb") as fh:
+            cls.blob = fh.read()
+        cls.fdt = fdt_mod.Fdt.parse(cls.blob)
+
+    def test_header(self):
+        self.assertEqual(cls_magic(self.blob), 0xD00DFEED)
+
+    def test_roundtrip_is_stable(self):
+        again = fdt_mod.Fdt.parse(self.fdt.to_bytes())
+        self.assertEqual(sum(1 for _ in self.fdt), sum(1 for _ in again))
+
+    def test_roundtrip_preserves_properties(self):
+        again = fdt_mod.Fdt.parse(self.fdt.to_bytes())
+        for node in self.fdt.root.walk():
+            other = again.find(node.path)
+            self.assertIsNotNone(other, node.path)
+            self.assertEqual(node.props, other.props, node.path)
+
+    def test_root_is_the_first_node(self):
+        # A .dtb's first FDT_BEGIN_NODE *is* the root; reading it as a child of a
+        # synthetic root puts every real path one level too deep.
+        self.assertEqual(self.fdt.root.name, "")
+        self.assertIsNotNone(self.fdt.find("/cpus"))
+        self.assertIsNotNone(self.fdt.find("/memory"))
+        self.assertIsNotNone(self.fdt.find("/reserved-memory"))
+
+    def test_cells_come_from_the_parent(self):
+        # The SPMI arbiter declares #address-cells = <2> for its children while its own
+        # reg is a list of (u32, u32) pairs.  Reading the node's own value turns
+        # 0x0800f000, 0x1000 into one bogus 64-bit address.
+        spmi = self.fdt.find("/soc/qcom,spmi@800f000")
+        self.assertIsNotNone(spmi)
+        tuples = fdt_mod.reg_tuples(spmi)
+        self.assertEqual(len(tuples), 5)
+        self.assertEqual(tuples[0], (0x0800F000, 0x1000))
+        self.assertEqual(tuples[4], (0x0800A000, 0x3000))
+
+    def test_unit_addresses_are_hex(self):
+        self.assertEqual(fdt_mod.parse_unit("c0c4000"), 0x0C0C4000)
+        self.assertEqual(fdt_mod.parse_unit("0x0c170000"), 0x0C170000)
+        self.assertIsNone(fdt_mod.parse_unit("zzz"))
+
+    def test_rejects_a_non_tree(self):
+        with self.assertRaises(fdt_mod.FdtError):
+            fdt_mod.Fdt.parse(b"not a device tree at all, no sir")
+
+
+def cls_magic(blob):
+    return struct.unpack(">I", blob[:4])[0]
+
+
+# --------------------------------------------------------------------------
+class HardwareMapTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(DTB, "rb") as fh:
+            cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+
+    def test_soc_args_match_the_reference_project(self):
+        """The nine values must equal the reference project's soc.args exactly."""
+        derived = dict(self.hw.soc_args)
+        self.assertEqual(derived, REFERENCE_SOC_ARGS)
+
+    def test_msm_id(self):
+        self.assertEqual(self.hw.msm_id, 0x13D)          # 317, the SDM660
+
+    def test_cpus(self):
+        self.assertEqual(self.hw.cpus, [0, 1, 2, 3, 0x64, 0x65, 0x66, 0x67])
+
+    def test_gic(self):
+        self.assertEqual(self.hw.address("gic"), 0x17A00000)
+        # one megabyte higher than the reference phone's 0x17a60000
+        self.assertEqual(self.hw.address("gic_redist"), 0x17B00000)
+        self.assertNotEqual(self.hw.address("gic_redist"), REFERENCE["gic_redist"])
+
+    def test_storage_is_emmc_not_ufs(self):
+        self.assertEqual(self.hw.address("sdhc1"), 0x0C0C4000)
+        self.assertEqual(self.hw.address("sdhc2"), 0x0C084000)
+        # the vendor tree turns the UFS node on; the phone has no UFS
+        self.assertTrue(self.hw.get("ufs").present)
+
+    def test_spmi_arbiter_windows(self):
+        self.assertEqual(self.hw.address("spmi_arb"), 0x0800F000)
+        self.assertEqual(self.hw.address("spmi_arb_cnfg"), 0x0800A000)
+        self.assertEqual(self.hw.address("spmi_arb_obs"), 0x09400000)
+        self.assertEqual(self.hw.address("spmi_arb_intr"), 0x0A400000)
+
+    def test_glink_not_ipcc(self):
+        self.assertTrue(self.hw.get("glink_modem").present)
+        self.assertTrue(self.hw.get("rpm_glink").present)
+        self.assertFalse(self.hw.get("ipcc").present)
+        self.assertFalse(self.hw.get("aoss").present)
+        self.assertFalse(self.hw.get("cmd_db").present)
+
+    def test_absent_arguments_are_reported_not_invented(self):
+        absent = dict(self.hw.absent)
+        for name in ("soc_cmd_db", "soc_ipcc", "soc_aoss"):
+            self.assertIn(name, absent)
+        self.assertNotIn("soc_ipcc", dict(self.hw.soc_args))
+
+    def test_secure_regions(self):
+        regions = secure_regions(self.hw)
+        self.assertTrue(regions)
+        self.assertEqual(min(a for _, a, _ in regions), 0x85600000)
+        self.assertEqual(max(a + s for _, a, s in regions), 0x95000000)
+
+    def test_memory_is_the_placeholder(self):
+        self.assertIsNone(self.hw.memory)
+        self.assertTrue(any("/memory" in w for w in self.hw.warnings))
+
+    def test_panel_is_not_invented(self):
+        # The tree names the interface but not which panel this phone has.
+        self.assertEqual(self.hw.panel.get("interface"), "dsi")
+        self.assertTrue(self.hw.panel.get("candidates"))
+        self.assertTrue(any("panel" in w.lower() for w in self.hw.warnings))
+
+    def test_command_line_fits(self):
+        text = boot_args(self.hw)
+        self.assertLessEqual(len(text) + 1, 512)
+        self.assertIn("cpus=8", text)
+        self.assertIn("bootcpu=7", text)
+        self.assertIn("soc_smem=0x86000000", text)
+
+    def test_deltas_name_the_real_blockers(self):
+        areas = {d.area: d for d in deltas(self.hw)}
+        self.assertEqual(areas["gic_redist"].verdict, "value")
+        self.assertEqual(areas["storage"].verdict, "driver")
+        self.assertEqual(areas["gpu"].verdict, "driver")
+        self.assertEqual(areas["timer_intid"].this_phone, "19")
+
+
+# --------------------------------------------------------------------------
+class PayloadTest(unittest.TestCase):
+    def test_roundtrip(self):
+        payload = payload_mod.build(kernel=b"K" * 1000, ramdisk=b"R" * 64,
+                                    cmdline="debug=0x8 serial=3")
+        again = payload_mod.Payload.parse(payload.to_bytes())
+        self.assertEqual(again.names(), ["kernel", "ramdisk", "cmdline"])
+        self.assertEqual(again.get("kernel"), b"K" * 1000)
+        self.assertEqual(again.get("cmdline"), b"debug=0x8 serial=3\0")
+
+    def test_magic_is_little_endian(self):
+        self.assertEqual(payload_mod.Payload().to_bytes()[:4], b"XNUP")
+
+    def test_rejects_a_non_payload(self):
+        with self.assertRaises(ValueError):
+            payload_mod.Payload.parse(b"NOPE" + b"\0" * 32)
+
+    def test_entry_names_are_bounded(self):
+        with self.assertRaises(ValueError):
+            payload_mod.Payload().add("x" * 40, b"")
+
+
+# --------------------------------------------------------------------------
+class BootImageTest(unittest.TestCase):
+    def setUp(self):
+        self.kernel = arm64_kernel()
+
+    def test_roundtrip_every_version(self):
+        for version in (0, 1, 2, 3, 4):
+            with self.subTest(version=version):
+                image = bootimg_mod.BootImage(kernel=self.kernel, ramdisk=b"dummy",
+                                              header_version=version)
+                if version == 2:
+                    image.dtb = b"D" * 128
+                    image.recovery_dtbo = b"T" * 64
+                if version == 1:
+                    image.recovery_dtbo = b"T" * 64
+                parsed = bootimg_mod.BootImage.parse(image.to_bytes())
+                self.assertEqual(parsed.header_version, version)
+                self.assertEqual(parsed.kernel, self.kernel)
+                self.assertEqual(parsed.ramdisk, b"dummy")
+                if version == 2:
+                    self.assertEqual(parsed.dtb, b"D" * 128)
+                    self.assertEqual(parsed.recovery_dtbo, b"T" * 64)
+
+    def test_reference_layout_is_four_bytes_longer(self):
+        self.assertEqual(bootimg_mod.REFERENCE_V0_HEADER_SIZE
+                         - bootimg_mod.V0_HEADER_SIZE, 4)
+
+    def test_arm64_detection(self):
+        self.assertTrue(bootimg_mod.kernel_is_arm64(self.kernel))
+        self.assertFalse(bootimg_mod.kernel_is_arm64(b"\0" * 64))
+
+    def test_shim_target(self):
+        self.assertEqual(bootimg_mod.shim_target(self.kernel), (0x9FC00000, 0x400000))
+
+
+# --------------------------------------------------------------------------
+class ImgTest(unittest.TestCase):
+    def test_img3(self):
+        blob = struct.pack(">4I", img4_mod.IMG3_MAGIC, 25, 0x6B726E6C, 9) + b"KERNELDAT"
+        image = img4_mod.Img3.parse(blob)
+        self.assertEqual(image.type, "krnl")
+        self.assertEqual(image.kind, "kernel")
+        self.assertEqual(image.data, b"KERNELDAT")
+
+    def test_img4_is_der(self):
+        blob = bytes.fromhex("3082") + struct.pack(">H", 6) + bytes.fromhex("020101020102")
+        self.assertTrue(img4_mod.is_img4(blob))
+        tree = img4_mod.der_tree(blob)
+        self.assertEqual(tree[0].tag, 0x30)
+        self.assertEqual(len(tree[0].children), 2)
+
+    def test_finds_img3_inside_a_container(self):
+        inner = struct.pack(">4I", img4_mod.IMG3_MAGIC, 24, 0x69626F74, 8) + b"IBOOTDAT"
+        blob = b"\0" * 64 + inner
+        self.assertEqual([i.type for i in img4_mod.find_img3(blob)], ["ibot"])
+
+
+# --------------------------------------------------------------------------
+class MachOTest(unittest.TestCase):
+    def _image(self, endian="<"):
+        segname = b"__TEXT".ljust(16, b"\0")
+        seg = (segname + struct.pack(endian + "QQQ", 0xFFFFF00070004000, 0x400000, 0)
+               + struct.pack(endian + "IIIII", 0x400000, 7, 5, 0, 0))
+        cmds = (struct.pack(endian + "II", 0x19, 68) + seg
+                + struct.pack(endian + "II", 0x1B, 24) + uuid.uuid4().bytes
+                + struct.pack(endian + "II", 0x32, 24)
+                + struct.pack(endian + "IIII", 2, (16 << 16) | (5 << 8), (16 << 16) | (5 << 8), 0)
+                + struct.pack(endian + "II", 0x2C, 20) + struct.pack(endian + "III", 0, 0, 0))
+        header = struct.pack(endian + "I7I", 0xFEEDFACF, 0x0100000C, 0x80000002,
+                             12, 4, len(cmds), 0, 0)
+        return header + cmds
+
+    def test_little_endian_arm64e_kernel(self):
+        image = macho_mod.MachO.parse(self._image("<"))
+        self.assertTrue(image.is_arm64e)
+        self.assertTrue(image.is_kernel)
+        self.assertEqual(image.build[1], "iOS")
+        self.assertEqual(len(image.segments), 1)
+        self.assertEqual(image.segments[0].name, "__TEXT")
+
+    def test_big_endian(self):
+        image = macho_mod.MachO.parse(self._image(">"))
+        self.assertEqual(image.cpu_type, 0x0100000C)
+        self.assertEqual(image.endian, ">")
+
+    def test_rejects_a_non_macho(self):
+        with self.assertRaises(ValueError):
+            macho_mod.MachO.parse(b"\x00" * 64)
+
+
+# --------------------------------------------------------------------------
+class GptTest(unittest.TestCase):
+    def _image(self, names):
+        def entry(name, first, last):
+            return (uuid.UUID("b0e65050-e9b5-4433-87c0-68b6b72699c7").bytes_le
+                    + uuid.uuid4().bytes_le + struct.pack("<QQ", first, last)
+                    + struct.pack("<Q", 0)
+                    + name.encode("utf-16-le").ljust(72, b"\0"))
+        entries = b"".join(entry(n, 2048 + i * 1000, 2048 + i * 1000 + 999)
+                           for i, n in enumerate(names))
+        header = struct.pack("<8sIIIIQQQQ16sQIII", b"EFI PART", 0x00010000, 92, 0, 0,
+                             1, 2, 34, 100000, uuid.uuid4().bytes, 2, len(names), 128, 0)
+        return b"\0" * 510 + b"\x55\xaa" + header.ljust(512, b"\0") + \
+            entries.ljust(512 * len(names), b"\0")
+
+    def test_slots(self):
+        gpt = gpt_mod.Gpt.parse(self._image(["boot_a", "boot_b", "persist", "system_a",
+                                             "system_b", "vbmeta_a", "vbmeta_b",
+                                             "userdata"]))
+        self.assertEqual(gpt.ab_pairs(), ["boot", "system", "vbmeta"])
+        self.assertEqual(gpt.by_name("boot_a")[0].slot, "a")
+        self.assertEqual(gpt.by_name("persist")[0].slot, None)
+
+    def test_firmware_list(self):
+        gpt = gpt_mod.Gpt.parse(self._image(["persist", "modem", "boot_a", "userdata"]))
+        names = [n for n, _ in gpt_mod.partitions_for_firmware(gpt)]
+        self.assertEqual(names, ["persist", "modem", "boot_a"])
+
+    def test_rejects_a_non_gpt(self):
+        with self.assertRaises(ValueError):
+            gpt_mod.Gpt.parse(b"\0" * 2048)
+
+
+# --------------------------------------------------------------------------
+class ShimTest(unittest.TestCase):
+    def test_assembles(self):
+        blob = shim_mod.build(SHIM_SRC)
+        self.assertGreater(len(blob), 256)
+        self.assertEqual(len(blob) % 4, 0)
+
+    def test_starts_by_saving_the_two_pointers(self):
+        # The code is at text_offset, not at the image base: the first 64 bytes are the
+        # arm64 Linux Image header.
+        blob = shim_mod.build(SHIM_SRC)
+        at, _size = bootimg_mod.shim_target(blob)
+        self.assertEqual(blob[at:at + 8], bytes.fromhex("f30300aaf40301aa"))
+
+    def test_carries_an_arm64_image_header(self):
+        # Without this the image is a flat binary that only a loader already told its
+        # address can run -- which is what a boot image must not depend on.
+        blob = shim_mod.build(SHIM_SRC)
+        self.assertTrue(bootimg_mod.kernel_is_arm64(blob))
+        self.assertEqual(blob[56:60], b"ARMd")
+        at, size = bootimg_mod.shim_target(blob)
+        self.assertEqual(at, 0x40)
+        self.assertEqual(size, len(blob))
+        # code0 branches over the header, so entering at the image base also works.
+        self.assertEqual(int.from_bytes(blob[0:4], "little"), 0x14000010)
+
+    def test_the_vm_enters_at_text_offset(self):
+        from mia.vm.machine import Machine
+        blob = shim_mod.build(SHIM_SRC)
+        machine = Machine()
+        self.assertEqual(machine.entry(blob), Machine.SHIM_BASE + 0x40)
+
+    def test_a_flat_binary_is_entered_at_its_base(self):
+        from mia.vm.machine import Machine
+        machine = Machine()
+        self.assertEqual(machine.entry(b"\x00" * 64), Machine.SHIM_BASE)
+
+    def test_rejects_bad_source(self):
+        with self.assertRaises(shim_mod.AssembleError):
+            shim_mod.assemble("this is not an instruction")
+
+
+# --------------------------------------------------------------------------
+class VmTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shim = shim_mod.build(SHIM_SRC)
+        with open(DTB, "rb") as fh:
+            cls.dtb = fh.read()
+        cls.hw = build_map(fdt_mod.Fdt.parse(cls.dtb))
+        cls.payload = payload_mod.build(kernel=b"K" * 4096, ramdisk=b"R" * 512,
+                                        cmdline=boot_args(cls.hw)).to_bytes()
+
+    def _boot(self, shim=None, payload=None):
+        machine = Machine(hw=self.hw)
+        machine.load(shim or self.shim, self.dtb, payload or self.payload)
+        return machine.run()
+
+    def test_boots_the_shim(self):
+        result = self._boot()
+        self.assertTrue(result.ok, result.faults)
+        self.assertTrue(result.reached_handoff)
+        self.assertIn("jasmine_sprout (SDM660)", result.console)
+        self.assertIn("device tree   ok", result.console)
+        self.assertIn("payload       XNUP", result.console)
+        self.assertIn("handoff", result.console)
+
+    def test_memory_map_is_the_phones(self):
+        machine = Machine(hw=self.hw)
+        bases = {r.name: r.base for r in machine.regions + machine.unmapped}
+        self.assertEqual(bases["GICD"], 0x17A00000)
+        self.assertEqual(bases["GICR"], 0x17B00000)
+        self.assertEqual(bases["BLSP1 UART2 (the console)"], 0x0C170000)
+        self.assertEqual(bases["eMMC (SDHC1)"], 0x0C0C4000)
+
+    def test_secure_region_is_left_unmapped(self):
+        machine = Machine(hw=self.hw)
+        secure = [r for r in machine.unmapped if r.kind == "secure"]
+        self.assertEqual(len(secure), 1)
+        self.assertEqual(secure[0].base, 0x85600000)
+        self.assertEqual(secure[0].end, 0x95000000)
+
+    def test_vm_faults_on_the_secure_firmware_memory(self):
+        """The negative test that matters: writing where the modem lives must fail."""
+        bad = shim_mod.assemble("""
+                movz x1, #0x0000
+                movk x1, #0x8560, lsl #16
+                movz w0, #0xBEEF
+                movk w0, #0xDEAD, lsl #16
+                str  w0, [x1]
+                movz x1, #0x0004
+                movk x1, #0x0C17, lsl #16
+                str  w0, [x1]
+        """)
+        result = self._boot(shim=bad)
+        self.assertFalse(result.ok)
+        self.assertTrue(any("secure firmware" in f for f in result.faults), result.faults)
+
+    def test_rejects_a_payload_with_a_bad_magic(self):
+        result = self._boot(payload=b"XXXX" + self.payload[4:])
+        self.assertFalse(result.ok)
+        self.assertIn("FATAL: bad magic", result.console)
+
+    def test_rejects_a_tree_with_a_bad_magic(self):
+        machine = Machine(hw=self.hw)
+        machine.load(self.shim, b"\0" * len(self.dtb), self.payload)
+        result = machine.run()
+        self.assertFalse(result.ok)
+        self.assertIn("FATAL: bad magic", result.console)
+
+
+# --------------------------------------------------------------------------
+class PreflightTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(DTB, "rb") as fh:
+            cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+
+    def test_the_ram_window_is_asked_of_the_tree_first(self):
+        # /memory is the zero-filled placeholder the bootloader fills, so the tree does
+        # not state the RAM and the answer has to say where it came from.
+        base, size, source = preflight_mod.ram_window(self.hw)
+        self.assertEqual(base, 0x80000000)
+        self.assertEqual(size, 0x100000000)
+        self.assertNotIn("tree", source.split(";")[0].lower(),
+                         "the tree does not state the RAM; the source must say so")
+        self.assertIn("PlatformMemoryMapLib", source)
+
+    def test_the_payload_address_is_inside_the_ram_and_says_where(self):
+        # 0xF0000000 is inside this phone's RAM, 2.25 GiB below its top, in the lower
+        # bank -- and it is NOT "the last 16 MiB", which an earlier version claimed.
+        report = Report()
+        preflight_mod.check_payload_placement(self.hw, 4096, report=report)
+        note = [f for f in report.findings if f.area == "payload placement"][0]
+        self.assertEqual(note.severity, preflight_mod.NOTE)
+        self.assertIn("2.25 GiB below", note.message)
+        self.assertIn("lower half", note.detail)
+        self.assertIn("0x17f000000-0x180000000", note.detail)
+        self.assertNotIn("last 16 MiB of the RAM", note.message)
+        self.assertNotIn("last 16 MiB of the RAM", note.detail)
+
+    def test_a_payload_past_the_top_of_the_ram_is_still_an_error(self):
+        # A base inside the RAM whose end runs past the top of it is a real fault, and
+        # the corrected wording must not have hidden it.
+        report = preflight_mod.check_payload_placement(self.hw, 0x200000,
+                                                       payload_base=0x17FFF0000)
+        self.assertFalse(report.ok)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR
+                            and "past the top" in f.message for f in report.findings))
+
+    def test_the_carve_out_is_what_makes_the_address_safe(self):
+        # The loader splits the largest free block at the payload reservation.  Without
+        # that split the address inside the RAM would be a real error.
+        report = preflight_mod.check_payload_carveout("")
+        self.assertFalse(report.ok)
+        self.assertTrue(any(f.severity == preflight_mod.ERROR for f in report.findings))
+
+    def test_a_source_that_mentions_the_payload_only_in_a_comment_is_not_a_carve_out(self):
+        source = ("/* PAYLOAD_BASE and PAYLOAD_MAX_SIZE are the reservation. */\n"
+                  "static int choose_window(void) { return 1; }\n")
+        report = preflight_mod.check_payload_carveout(source)
+        self.assertFalse(report.ok)
+
+    def test_platform_table_flags_the_redistributor(self):
+        report = preflight_mod.check_platform_table(self.hw)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("0x17b00000" in f.message for f in report.errors))
+
+    def test_the_timer_is_compared_with_the_trees_own_ppi_list(self):
+        report = preflight_mod.check_timer(self.hw)
+        finding = [f for f in report.findings if f.area == "timer"][0]
+        self.assertEqual(finding.severity, preflight_mod.WARNING)
+        self.assertIn("27", finding.message)
+        self.assertIn("16, 17, 18, 19", finding.message)
+        self.assertIn("INTID 19", finding.detail)
+        # The number is not a loader field, and the finding has to say so.
+        self.assertIn("not a board-package value", finding.detail)
+
+    def test_secure_memory_is_reported(self):
+        report = preflight_mod.check_secure_regions(self.hw, payload_mod.PAYLOAD_BASE, 4096)
+        self.assertTrue(any(f.area == "secure memory" and f.severity == "note"
+                            for f in report.findings))
+
+    def test_driver_gaps_are_warnings_not_silence(self):
+        report = preflight_mod.check_driver_gaps(self.hw)
+        areas = {f.area for f in report.findings}
+        self.assertIn("driver gap", areas)
+        self.assertGreaterEqual(len(report.warnings), 6)
+
+    def test_the_full_report_has_exactly_the_errors_that_are_real(self):
+        # One error, not two: the payload placement was never a fault -- the loader
+        # splits its window around the reservation -- and calling it one sent the port
+        # chasing a patch for code that was already correct.  What is left is the
+        # reference phone's gic_redist, which is genuinely wrong for this chip.
+        report = preflight_mod.preflight(self.hw, payload=b"\0" * 4096)
+        self.assertFalse(report.ok)
+        self.assertEqual(len(report.errors), 1)
+        self.assertEqual(report.errors[0].area, "platform table")
+        self.assertIn("0x17b00000", report.errors[0].message)
+        # And the payload placement is reported, as a fact, not as a fault.
+        self.assertTrue(any(f.area == "payload placement" and f.severity == preflight_mod.NOTE
+                            for f in report.findings))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+
+# --------------------------------------------------------------------------
+class BoardPackageTest(unittest.TestCase):
+    """The board package the common kernel builds from, generated from the tree."""
+
+    @classmethod
+    def setUpClass(cls):
+        from mia import boardpkg as boardpkg_mod
+        cls.tmp = tempfile.mkdtemp()
+        cls.paths = boardpkg_mod.generate(DTB, cls.tmp)
+        with open(os.path.join(cls.tmp, "soc.dtsi"), encoding="utf-8") as fh:
+            cls.soc = fh.read()
+        with open(os.path.join(cls.tmp, "board.dts"), encoding="utf-8") as fh:
+            cls.board = fh.read()
+        with open(DTB, "rb") as fh:
+            cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+
+    @classmethod
+    def tearDownClass(cls):
+        import shutil
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_generates_four_files(self):
+        self.assertEqual([os.path.basename(p) for p in self.paths],
+                         ["board.dts", "soc.dtsi", "README.md", "memory.conf"])
+
+    def test_the_carve_out_is_written_as_data(self):
+        # The board package has no key for this, so it is written where a check can read
+        # it -- and the VM's own unmapped region is compared against it.
+        with open(os.path.join(self.tmp, "memory.conf"), encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn("carveout 0x85600000 0xfa00000", text)
+        self.assertIn("modem_fw_region", text)
+        self.assertIn("adsp_fw_region", text)
+
+    def test_the_carve_out_matches_the_vms_unmapped_region(self):
+        from mia.vm.machine import Machine
+        with open(DTB, "rb") as fh:
+            hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        machine = Machine(hw=hw)
+        unmapped = [(r.base, r.size) for r in machine.unmapped]
+        self.assertEqual(len(unmapped), 1)
+        base, size = unmapped[0]
+        self.assertEqual((base, size), (0x85600000, 0x95000000 - 0x85600000))
+        # And the tree's own regions are inside it.
+        for name, address, region_size in secure_regions(hw):
+            self.assertGreaterEqual(address, base)
+            self.assertLessEqual(address + region_size, base + size)
+
+    def test_gic_redist_is_this_chips_not_the_reference_phones(self):
+        self.assertIn("gic-redist = <0x17b00000>;", self.soc)
+        self.assertNotIn("<0x17a60000>", self.soc)
+
+    def test_platform_values_match_the_tree(self):
+        report = preflight_mod.check_board_package(self.soc, self.hw)
+        self.assertEqual(report.errors, [],
+                         [f.message for f in report.errors])
+        self.assertTrue(any(f.severity == "ok" and "gic-redist" in f.message
+                            for f in report.findings))
+
+    def test_the_reference_value_is_caught(self):
+        """The negative test: a package carrying the reference phone's value fails."""
+        bad = self.soc.replace("gic-redist = <0x17b00000>;",
+                               "gic-redist = <0x17a60000>;")
+        report = preflight_mod.check_board_package(bad, self.hw)
+        self.assertFalse(report.ok)
+        self.assertTrue(any("reference phone" in f.message for f in report.errors))
+
+    def test_io_window_does_not_swallow_the_ram(self):
+        # The first version of this generator produced io-size = 0x100000000, because
+        # the glink transports and the framebuffer report memory addresses, not MMIO.
+        match = re.search(r"io-size\s*=\s*<([^>]+)>", self.soc)
+        self.assertIsNotNone(match)
+        size = int(match.group(1), 0)
+        self.assertLessEqual(size, 0x20000000)
+        self.assertGreaterEqual(size, 0x1000000)
+
+    def test_braces_balance(self):
+        for text in (self.soc, self.board):
+            live = [l for l in text.splitlines() if not l.strip().startswith("//")]
+            self.assertEqual(sum(l.count("{") for l in live),
+                             sum(l.count("}") for l in live))
+
+    def test_unknown_sections_are_commented_not_guessed(self):
+        # The tree does not identify the panel, so display { } must stay commented.
+        self.assertIn("// display {", self.soc)
+        self.assertNotIn("\tdisplay {", self.soc)
+        # Nor does it state the APCS node, so cpufreq { } stays commented.
+        self.assertIn("// cpufreq {", self.soc)
+
+    def test_features_is_empty(self):
+        # No driver has been seen to work on this board, so none may be listed.
+        self.assertIn("features = <>;", self.board)
+
+
+# --------------------------------------------------------------------------
+class LoaderPatchTest(unittest.TestCase):
+    """The loader patch: a claim about upstream's code, checked rather than trusted."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.patch_path = os.path.join(REPO, "patches", "jasmine_sprout-xnuloader.patch")
+        with open(cls.patch_path, encoding="utf-8") as fh:
+            cls.patch = fh.read()
+        cls.files = preflight_mod.parse_patch(cls.patch)
+
+    def test_it_names_one_file(self):
+        self.assertEqual(list(self.files), ["arch/arm64/boot/src/window.c"])
+
+    def test_every_hunk_has_context_and_a_change(self):
+        for hunks in self.files.values():
+            for hunk in hunks:
+                body = hunk[1:]
+                self.assertTrue(any(l[:1] == " " for l in body),
+                                "a hunk with no context can apply anywhere")
+                self.assertTrue(any(l[:1] in ("+", "-") for l in body),
+                                "a hunk with no change is a no-op")
+
+    def test_the_patched_source_still_carves_the_payload_out(self):
+        # The property the patch exists for, checked on the code the patch produces.
+        for name, hunks in self.files.items():
+            report = preflight_mod.check_loader_patch(self.patch)
+        self.assertTrue(report.ok, [f.message for f in report.errors])
+        self.assertTrue(any(f.severity == preflight_mod.OK and f.area == "payload carve-out"
+                            for f in report.findings))
+
+    def test_the_patch_adds_the_two_limits_it_claims(self):
+        text = preflight_mod.patch_post_image(self.files["arch/arm64/boot/src/window.c"])
+        # the clamp to the top of the RAM
+        self.assertIn("ram_top", text)
+        self.assertIn("best_size = ram_top - best_base;", text)
+        # and the split around the reservation, on the forced path too
+        self.assertIn("pay_lo", text)
+        self.assertIn("pay_hi", text)
+
+    def test_a_patch_with_no_file_header_is_rejected(self):
+        report = preflight_mod.check_loader_patch("Subject: nothing here\n")
+        self.assertFalse(report.ok)
+        self.assertTrue(any("no file header" in f.message for f in report.errors))
+
+    def test_a_patch_that_does_not_fit_the_source_is_rejected(self):
+        # The stronger check: applied to the file it was written against, a patch whose
+        # context has moved has to fail rather than be assumed to apply.
+        wrong = "arch/arm64/boot/src/window.c"
+        report = preflight_mod.check_loader_patch(self.patch, pristine={wrong: "int main;\n"})
+        self.assertFalse(report.ok)
+        self.assertTrue(any("does not apply cleanly" in f.message for f in report.errors))
+
+    def test_the_kernel_timer_patch_is_a_kernel_change(self):
+        path = os.path.join(REPO, "patches", "jasmine_sprout-gic-vtimer.patch")
+        with open(path, encoding="utf-8") as fh:
+            patch = fh.read()
+        files = preflight_mod.parse_patch(patch)
+        self.assertEqual(list(files), ["arch/arm64/kernel/gic_v3_irq.c"])
+        text = preflight_mod.patch_post_image(files["arch/arm64/kernel/gic_v3_irq.c"])
+        self.assertIn("GIC_INTID_VTIMER        19", text)
+        self.assertNotIn("GIC_INTID_VTIMER        27", text)
+
+
+# --------------------------------------------------------------------------
+class KernelConfigTest(unittest.TestCase):
+    """The kernel config fragment: its grammar, and what it leaves out.
+
+    The grammar is the one ``tools/kconfig.py``'s ``read_fragment()`` enforces, and it is
+    strict: every line fullmatches ``CONFIG_NAME=y`` or ``# CONFIG_NAME is not set``, or
+    is a comment, or the file is rejected with a KconfigError.  An earlier version of
+    this file wrote ``CONFIG_QCOM_UFS is not set`` and ``CONFIG_QCOM_CPUFREQ is set``,
+    which match neither form -- upstream would have refused the whole fragment.
+    """
+
+    #: The Kconfig symbols the common kernel actually describes, as read out of its
+    #: drivers/board/Kconfig and arch/arm64/Kconfig.  A fragment naming anything else is
+    #: rejected by tools/kconfig.py, so the names have to be these.
+    REAL_SYMBOLS = {
+        "ADRENO_A6XX", "AUDIO_DSP", "BACKLIGHT", "BATTERY_FROM_LOADER", "BT_WCN6750",
+        "BT_WCN_UART", "CAMERA_SM7325", "HAPTIC", "IMU_LSM6DSO", "MODEM_SM7325",
+        "PROFILER", "QCOM_BUTTONS", "QCOM_CMD_DB", "QCOM_CPUFREQ", "QCOM_DDR_VOTE",
+        "QCOM_GCC", "QCOM_GENI", "QCOM_GLINK", "QCOM_QRTR", "QCOM_RPMH", "QCOM_RTC",
+        "QCOM_SCM", "QCOM_SCMI_PERF", "QCOM_SMEM", "QCOM_SMMU", "QCOM_SPMI",
+        "QCOM_THERMAL", "QCOM_TLMM", "QCOM_UFS", "SPEAKER_AMPS", "TORCH",
+        "TOUCH_FT5X06", "TOUCH_FTS", "TOUCH_GOODIX", "WIFI_WCN6750",
+    }
+
+    # tools/kconfig.py: re.fullmatch(r'CONFIG_([A-Z0-9_]+)=(y|n)', line) or
+    #                   re.fullmatch(r'# CONFIG_([A-Z0-9_]+) is not set()', line)
+    SET = re.compile(r"CONFIG_([A-Z0-9_]+)=(y|n)")
+    UNSET = re.compile(r"# CONFIG_([A-Z0-9_]+) is not set")
+
+    @classmethod
+    def setUpClass(cls):
+        path = os.path.join(REPO, "device", "jasmine_sprout", "configs",
+                            "jasmine_sprout.config")
+        with open(path, encoding="utf-8") as fh:
+            cls.text = fh.read()
+        cls.lines = cls.text.splitlines()
+
+    def _directives(self):
+        """Every directive as (kind, name), and every line that is neither."""
+        directives, bad = [], []
+        for line in self.lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                match = self.UNSET.fullmatch(stripped)
+                if match:
+                    directives.append(("unset", match.group(1)))
+                continue
+            match = self.SET.fullmatch(stripped)
+            if match:
+                directives.append(("set", match.group(1)))
+            else:
+                bad.append(line)
+        return directives, bad
+
+    def test_every_line_is_a_valid_fragment_line(self):
+        """The check that stops the file being rejected by the kernel build."""
+        _, bad = self._directives()
+        self.assertEqual(bad, [], "not CONFIG_NAME=y or '# CONFIG_NAME is not set': %r" % (bad,))
+
+    def test_no_directive_carries_a_trailing_comment(self):
+        # A trailing comment makes the line fail the fullmatch, so the reasons have to go
+        # on their own line above the directive they explain.
+        for line in self.lines:
+            stripped = line.strip()
+            if stripped.startswith("#") or not stripped:
+                continue
+            self.assertNotIn("#", stripped, "a directive with a trailing comment: %r" % line)
+
+    def test_every_symbol_is_one_upstream_describes(self):
+        # This is the check that stops the fragment from being invented: an earlier
+        # version named CONFIG_HAKIOS_UFS, CONFIG_HAKIOS_IPCC and
+        # CONFIG_HAKIOS_THERMAL_TM, none of which exist.
+        names = {name for _, name in self._directives()[0]}
+        self.assertEqual(names - self.REAL_SYMBOLS, set())
+
+    def test_the_reference_phones_drivers_are_left_out(self):
+        unset = {name for kind, name in self._directives()[0] if kind == "unset"}
+        for name in ("QCOM_UFS", "ADRENO_A6XX", "TOUCH_GOODIX", "WIFI_WCN6750",
+                     "BT_WCN6750", "QCOM_CMD_DB", "QCOM_THERMAL", "MODEM_SM7325"):
+            self.assertIn(name, unset,
+                          "the reference phone's %s driver must not be started" % name)
+
+    def test_what_is_left_in_is_set(self):
+        set_ = {name for kind, name in self._directives()[0] if kind == "set"}
+        for name in ("QCOM_CPUFREQ", "QCOM_SMEM", "QCOM_GLINK", "QCOM_SPMI"):
+            self.assertIn(name, set_)
+
+    def test_it_says_it_has_not_been_compiled(self):
+        # The SDK is not available here, so the fragment is a statement of intent.  A
+        # config that reads as though it had been built would be a claim it cannot back.
+        self.assertIn("NOT been compiled", self.text)
+        self.assertIn("iPhoneOS SDK is not available", self.text)
+
+    def test_ipcc_and_aoss_are_not_claimed_as_symbols(self):
+        # There is no such Kconfig symbol; saying so is the honest answer, and inventing
+        # one would be the kind of claim this file exists to avoid.
+        names = {name for _, name in self._directives()[0]}
+        self.assertNotIn("QCOM_IPCC", names)
+        self.assertNotIn("QCOM_AOSS", names)
+        self.assertIn("There is no CONFIG_QCOM_IPCC", self.text)
+
+    def test_the_timer_is_named_as_a_patch_not_a_symbol(self):
+        names = {name for _, name in self._directives()[0]}
+        self.assertNotIn("QCOM_TIMER", names)
+        self.assertIn("GIC_INTID_VTIMER", self.text)
+        self.assertIn("jasmine_sprout-gic-vtimer.patch", self.text)
+
+    def test_the_timer_comment_says_which_ppi_is_the_standard_one(self):
+        # 27 is the ARM standard's EL1 virtual timer (PPI 11); this chip wires it to
+        # PPI 3.  Saying 27 is a *physical* timer, as an earlier version did, is wrong.
+        self.assertIn("PPI 11", self.text)
+        self.assertIn("INTID 27", self.text)
+        self.assertNotIn("non-secure physical", self.text)
+
+
+# --------------------------------------------------------------------------
+class ForcedWindowCTest(unittest.TestCase):
+    """The loader patch's arithmetic, compiled and run -- not modelled in Python.
+
+    The patch is C, and the bugs a review would look for in it are arithmetic ones: an
+    unsigned subtraction that underflows, a sum that wraps, a size measured from the
+    wrong end of an aligned address.  A Python model of the same logic would test the
+    model.  So this extracts the lines the patch actually adds, compiles them with the
+    system C compiler, and runs them.
+
+    If no compiler is available the tests are skipped, and they say so.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cc = None
+        for candidate in ("cc", "gcc", "clang"):
+            if shutil.which(candidate):
+                cls.cc = candidate
+                break
+        cls.harness_path = os.path.join(REPO, "tests", "c", "forced_window.c.in")
+        with open(cls.harness_path, encoding="utf-8") as fh:
+            cls.harness = fh.read()
+        cls.patch_path = os.path.join(REPO, "patches", "jasmine_sprout-xnuloader.patch")
+        with open(cls.patch_path, encoding="utf-8") as fh:
+            cls.patch = fh.read()
+
+    def _build_and_run(self, block, label):
+        """Compile the harness with `block` filled in, and return (rc, output)."""
+        work = tempfile.mkdtemp(prefix="forced-window-")
+        try:
+            source = self.harness.replace("@@PATCHED_BLOCK@@", block)
+            c_path = os.path.join(work, "forced_window.c")
+            with open(c_path, "w", encoding="utf-8") as fh:
+                fh.write(source)
+            binary = os.path.join(work, "forced_window")
+            build = subprocess.run(
+                [self.cc, "-std=c99", "-Wall", "-Wextra", "-O1", "-o", binary, c_path],
+                capture_output=True, text=True, timeout=120)
+            if build.returncode != 0:
+                return -1, "the %s block did not compile:\n%s" % (label, build.stderr)
+            run = subprocess.run([binary], capture_output=True, text=True, timeout=60)
+            return run.returncode, run.stdout + run.stderr
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _patched_block(self):
+        files = preflight_mod.parse_patch(self.patch)
+        hunks = files["arch/arm64/boot/src/window.c"]
+        # The forced-base block is the hunk that adds the most lines.
+        biggest = max(hunks, key=lambda h: sum(1 for l in h[1:] if l[:1] == "+"))
+        return "\n".join(l[1:] for l in biggest[1:] if l[:1] == "+")
+
+    def test_the_patched_block_compiles_and_passes_every_case(self):
+        if self.cc is None:
+            self.skipTest("no C compiler on this host")
+        rc, output = self._build_and_run(self._patched_block(), "patched")
+        self.assertEqual(rc, 0, output)
+        self.assertIn("all cases passed", output)
+
+    def test_the_block_before_the_fix_fails_the_two_cases(self):
+        """The negative control: the harness has to catch the bugs it was written for.
+
+        This is the arithmetic the patch replaced -- `ram_top - best_base` unguarded,
+        and the size above the reservation measured from the unrounded pay_hi.  If the
+        harness passed this too, it would be testing nothing.
+        """
+        if self.cc is None:
+            self.skipTest("no C compiler on this host")
+        buggy = """\t\tif (ram_top != 0 && best_base + best_size > ram_top) {
+\t\t\tbest_size = ram_top - best_base;
+\t\t}
+\t\tif (best_base < pay_hi && best_base + best_size > pay_lo) {
+\t\t\tuint64_t below = best_base < pay_lo ? pay_lo - best_base : 0;
+\t\t\tuint64_t above = best_base + best_size > pay_hi
+\t\t\t\t? best_base + best_size - pay_hi : 0;
+\t\t\tif (above > below) {
+\t\t\t\tbest_base = (pay_hi + BASE_ALIGN - 1) & ~(BASE_ALIGN - 1);
+\t\t\t\tbest_size = above;
+\t\t\t} else {
+\t\t\t\tbest_size = below;
+\t\t\t}
+\t\t}
+"""
+        rc, output = self._build_and_run(buggy, "unfixed")
+        self.assertEqual(rc, 1, "the harness accepted the arithmetic the patch fixed:\n%s" % output)
+        self.assertIn("FAIL", output)
+        # Both of the review's cases, named.
+        self.assertIn("forced base == ram_top", output)
+        self.assertIn("unaligned pay_hi", output)
