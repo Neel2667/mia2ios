@@ -6,10 +6,16 @@ guess which is which.
 
 Last updated: 2026-12-23. Branch `arena/aa9b1176-mia2ios`.
 
-> **Headline for this revision:** our shim executed on real SDM660 silicon. A bright green
-> bar appeared on the Mi A2's LCD after `fastboot boot`, with zero bytes flashed. That is
-> M1 of `docs/PORT-PLAN.md`, proven. It is also exactly the boundary of what is proven —
-> see "What this does not prove" below.
+> **Headline for this revision:** the shim now leaves a **flight record** in the phone's
+> pstore, so register state can be read back after a warm reboot with no UART cable. It
+> also corrects a real bug found while doing it: the shim and the VM both read
+> `GICD_TYPER` and called it `GICD_IIDR`, and because they agreed with each other nothing
+> caught it.
+>
+> **The previous headline still stands:** our shim executed on real SDM660 silicon. A
+> bright green bar appeared on the Mi A2's LCD after `fastboot boot`, with zero bytes
+> flashed. That is M1 of `docs/PORT-PLAN.md`, proven. It is also exactly the boundary of
+> what is proven — see "What this does not prove" below.
 
 ## What is verified, and how
 
@@ -32,8 +38,10 @@ Every line below is checked by `make check`, which exits non-zero if any of it i
 | The shim lights up the display | `tests/test_all.py` asserts the shim wrote `0x9d400000`-`0x9d5fffff` with `0xFF00FF00`, that nothing was written outside the reserved region, and that the pixels still land when the UART is dead |
 | **The shim has run on the phone** | **a bright green bar appeared on the Mi A2's LCD** — see "What has actually run on the phone" |
 | The boot image matches the phone's own `boot_a` | `tests/test_all.py` builds `out/boot.img` with the proven recipe and asserts every header field: v0, base 0, page 4096, `os_version 0x1200012C`, `Image.gz-dtb`, a non-empty ramdisk, and byte-identical on rebuild |
+| **The GIC's identity registers are read at their spec offsets** | `GICD_CTLR` 0x0000, `GICD_TYPER` 0x0004, `GICD_IIDR` 0x0008, from mainline `include/linux/irqchip/arm-gic-v3.h`. The shim and the VM used to *both* answer `0x17a00004` with the IIDR, so they agreed with each other and disagreed with the chip — a self-consistent error that no test could catch |
+| **The shim leaves a flight record in pstore** | the shim writes 128 bytes at `0xa0000000` (`pstore_reserve_mem_region@0`, plain RAM that survives a warm reset); `tools/mia/flightlog.py` decodes it; `mia preflight` checks the shim's `LOG_BASE`/`LOG_SIZE` against the tree and the parser so the two cannot drift |
 
-`make check` today: **37 checks, 0 errors, 9 warnings.** Eight of the warnings are the
+`make check` today: **41 checks, 0 errors, 9 warnings.** Eight of the warnings are the
 driver gaps below; the ninth is the timer's INTID, which is a difference between the tree
 and the kernel's compiled-in constant and not a defect. They are warnings and not errors
 because they do not make the image wrong — they make it incomplete.
@@ -92,6 +100,24 @@ That XNU boots, that iOS boots, or that this phone can run either. The shim is a
 hundred bytes of assembly that paints a rectangle. The loader (M3), the kernel (M4), the
 eight from-scratch drivers (M6) and the userland (M7) are all still ahead, and the
 external blockers below are unchanged.
+
+### The flight record is new, and has not been on the phone yet
+
+The record at `0xa0000000` is proven **in the VM**: the shim writes it, the parser reads it
+back, and a stalled UART is recorded as `console_dead = 1` while the green bar still paints.
+What is *not* proven is the part that only the phone can show — that pstore actually
+survives a warm reboot there, and that a reboot after a failure leaves the record readable.
+That is the next experiment, and it needs the phone.
+
+Two limits worth stating plainly, because a log that is trusted too much is worse than no
+log:
+
+* The record says **the last boot that reached `record_state()`**, not this boot. A boot
+  that died before the shim ran leaves the previous record in place, and the `seq` field is
+  the only hint. A cold boot or a power cycle clears it, because it is RAM.
+* `console_dead = 1` means the bounded poll on `MSM_UART_SR.TX_READY` gave up. That is
+  evidence the UART was not accepting characters, not proof the console is broken — the
+  poll is deliberately short so a dead UART cannot wedge the shim.
 
 ## What is blocking, and who has to unblock it
 

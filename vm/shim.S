@@ -37,7 +37,12 @@
 //      touched at all, because on real silicon the UART may be dead (no clock, wrong
 //      pads) and the screen is the only thing that can prove this image ran.  See
 //      paint_splash() below for the region, the size and the cache maintenance.
-//   2. console_init() + the banner, then the device tree, the payload, the GIC and the
+//   2. record_state()  -- write the flight record into the phone's pstore (0xa0000000).
+//      It is written here, right after the screen is lit, and again after the banner,
+//      so that a shim which dies anywhere later still leaves something behind.  The
+//      record holds the machine's registers as ABL left them, which is the state a
+//      bring-up needs and a UART cable cannot always give.
+//   3. console_init() + the banner, then the device tree, the payload, the GIC and the
 //      timer checks, then halt.
 //
 // WHAT DIFFERS ON REAL SILICON, and has to be written before this runs on the phone:
@@ -61,6 +66,12 @@
 //     interrupt can be taken.  The VM models only the read-only identification
 //     registers, so this file reads them and proves the address, and proves nothing
 //     about delivering an interrupt.
+//   * The flight record's persistence is a warm-reset property, not a cold one.  pstore
+//     is plain RAM at 0xa0000000: a warm reboot keeps it, a cold boot or a power cycle
+//     does not.  And if a boot dies before record_state() runs, the record on the phone
+//     is the PREVIOUS boot's -- the seq field says how far that boot got, and nothing in
+//     this file can tell you which boot wrote it.  Read the record as "the last boot
+//     that reached record_state()", never as "this boot".
 //   * cntfrq_el0 is Unicorn's 62.5 MHz, not the phone's 19.2 MHz.  The shim only prints
 //     it, so the difference does not matter here -- but a driver that divides by it
 //     would be wrong by 3.25x on the phone.
@@ -129,7 +140,24 @@
         // wedge the shim.  It is not larger because on a phone where the UART really is
         // dead every character of the log would otherwise pay for the full wait.
         .equ POLL_BUDGET, 0x00004000      // iterations to wait on the UART before giving up
-        .equ GICD_IIDR,  0x17A00004      // GICv3 distributor implementer/identity
+        // The GIC distributor's identity registers, at their spec offsets:
+        //   GICD_CTLR 0x0000, GICD_TYPER 0x0004, GICD_IIDR 0x0008
+        // from mainline include/linux/irqchip/arm-gic-v3.h (torvalds/linux master,
+        // sha ea5fd2374ebe022e93b0be5741a8f3c88385c82b).
+        //
+        // This file used to define GICD_IIDR as 0x17A00004, which is GICD_TYPER.  The
+        // VM modelled the same wrong offset, so the shim and the model agreed with each
+        // other and disagreed with the chip -- the error was self-consistent, which is
+        // why no test caught it and why it is worth writing down here.
+        .equ GICD_CTLR,  0x17A00000      // distributor control
+        .equ GICD_TYPER, 0x17A00004      // distributor type: SPI count and CPU count
+        .equ GICD_IIDR,  0x17A00008      // distributor implementer/identity
+        // The flight recorder: /reserved-memory/pstore_reserve_mem_region@0 in the live
+        // tree, reg = <0xa0000000 0x00400000>.  It is plain RAM, so it survives a warm
+        // reset -- the one place a bring-up can leave data for the next boot to read,
+        // which is why it needs no UART cable to be useful.
+        .equ LOG_BASE,   0xA0000000
+        .equ LOG_SIZE,   0x00000080      // the record, 128 bytes; see record_state()
         .equ FDT_MAGIC,  0xD00DFEED
         .equ XNUP_MAGIC, 0x50554E58
 
@@ -166,11 +194,33 @@ _start:
         // never ran".  Painting here means the display is proof of life on its own.
         bl   paint_splash
 
+        // The console's status as ABL left it, captured before console_init() writes
+        // MSM_UART_CR.  This is the one register that says whether the bootloader handed
+        // over a working UART, and console_init() is about to change it -- so it has to
+        // be read here or it is gone.  It is kept in the image rather than in a register
+        // because the routines below save only x19/x20, and x21..x28 would not survive
+        // a call to puts().
+        movz x0, #0x0008
+        movk x0, #0x0C17, lsl #16         // x0 = UART_BASE + UART_SR
+        ldr  w0, [x0]
+        adrp x2, uart_sr
+        add  x2, x2, :lo12:uart_sr
+        str  w0, [x2]
+
+        // Snapshot 1 of 2.  If the shim dies anywhere after this point, this record is
+        // what survives into the next boot, and its seq field says so.
+        bl   record_state
+
         bl   console_init
 
         adrp x0, msg_banner
         add  x0, x0, :lo12:msg_banner
         bl   puts
+
+        // Snapshot 2 of 2.  The banner is the first thing that actually drives putc(), so
+        // only now does console_dead mean anything: 0 if the UARTDM accepted bytes, 1 if
+        // the clock or the pads were dead and the bounded poll gave up.
+        bl   record_state
 
         // --- the device tree -------------------------------------------------
         // A device tree is big-endian, so the magic has to be byte-swapped after the
@@ -225,21 +275,26 @@ payload_ok:
         // --- the interrupt controller ---------------------------------------
         // The loader's platform table has to say 0x17a00000 here, and this phone's
         // redistributors start at 0x17b00000 -- one megabyte higher than the reference
-        // phone's 0x17a60000.  Reading the distributor's identity register proves the
+        // phone's 0x17a60000.  Reading the distributor's identity registers proves the
         // table's address is the chip's.
+        //
+        // TYPER first, then IIDR.  TYPER's bits [4:0] are ITLinesNumber -- (SPI count /
+        // 32) - 1 -- and its bits [9:5] are CPUNumber, the number of redistributors
+        // minus one, so 0x000000FF is 1024 SPIs on 8 cores.  That is a value a bring-up
+        // can actually check against the chip, which is why it is worth printing.
         movz x1, #0x0004
+        movk x1, #0x17A0, lsl #16         // x1 = GICD_TYPER
+        ldr  w1, [x1]
+        adrp x0, msg_gic_type
+        add  x0, x0, :lo12:msg_gic_type
+        bl   printh
+
+        movz x1, #0x0008
         movk x1, #0x17A0, lsl #16         // x1 = GICD_IIDR
-        ldr  w0, [x1]
-        adrp x0, msg_gic
-        add  x0, x0, :lo12:msg_gic
-        bl   puts
-        movz x1, #0x0004
-        movk x1, #0x17A0, lsl #16
-        ldr  w0, [x1]
-        bl   puthex
-        adrp x0, msg_nl
-        add  x0, x0, :lo12:msg_nl
-        bl   puts
+        ldr  w1, [x1]
+        adrp x0, msg_gic_iidr
+        add  x0, x0, :lo12:msg_gic_iidr
+        bl   printh
 
         // --- the timer -------------------------------------------------------
         // Qualcomm numbers the EL1 virtual timer PPI 3, which is INTID 19, not the
@@ -304,27 +359,190 @@ paint_loop:
         subs x10, x10, #1
         b.ne paint_loop
 
+        // The painted range has to reach the point of coherency before we trust it.  The
+        // same maintenance the flight record needs, so it lives in one place: clean_range.
+        movz x0, #0x0000
+        movk x0, #0x9D40, lsl #16         // x0 = FB_BASE
+        movz x1, #0
+        movk x1, #0x9D60, lsl #16         // x1 = FB_BASE + FB_PAINT
+        bl   clean_range
+        ldp  x29, x30, [sp], #16
+        ret
+
+// clean_range -- make [x0, x1) visible to everything that is not this CPU's cache
+//
+// Both the splash framebuffer and the pstore record are written by the CPU and read by
+// something else: the display's scanout, or the next boot.  A dirty line left in a
+// write-back cache would never reach either, so the range has to be cleaned to the point
+// of coherency.
+//
+// CACHE MAINTENANCE, and why it is conditional:
+//   `dc cvac` takes a VA and so needs a valid translation -- issuing it with the MMU off
+//   is CONSTRAINED UNPREDICTABLE and can fault.  So it is gated on SCTLR_EL1.M.  When the
+//   MMU is off the region is not cacheable in the first place, and when the MMU is on but
+//   SCTLR_EL1.C is clear the stores are already non-cacheable; in both cases `dsb sy`
+//   alone is sufficient and correct.  `dsb sy` is issued unconditionally, because it only
+//   orders -- it never cleans -- and ordering is always wanted before we hand over.
+//
+// x9 and x10 are clobbered, which is fine: both callers have finished with them.
+clean_range:
+        stp  x29, x30, [sp, #-16]!
+        mov  x29, sp
         mrs  x9, sctlr_el1
         tst  x9, #0x1                     // SCTLR_EL1.M: is the MMU on?
-        b.eq paint_order                  // MMU off: nothing cached, ordering is enough
+        b.eq clean_order                  // MMU off: nothing cached, ordering is enough
         tst  x9, #0x4                     // SCTLR_EL1.C: are the caches on?
-        b.eq paint_order                  // MMU on, caches off: stores are already visible
-        // MMU on and caches on: clean the painted range by VA to the point of coherency.
+        b.eq clean_order                  // MMU on, caches off: stores are already visible
+        // MMU on and caches on: clean the range by VA to the point of coherency.
         mrs  x9, ctr_el0
         and  x9, x9, #0xF                 // CTR_EL0.DminLine: log2 of the line size, in words
         mov  x10, #4
         lsl  x10, x10, x9                 // x10 = the cache line size in bytes
-        movz x0, #0x0000
-        movk x0, #0x9D40, lsl #16         // x0 = FB_BASE
-        movz x11, #0
-        movk x11, #0x9D60, lsl #16        // x11 = FB_BASE + FB_PAINT
-paint_clean:
+clean_loop:
         dc   cvac, x0
         add  x0, x0, x10
-        cmp  x0, x11
-        b.lo paint_clean
-paint_order:
+        cmp  x0, x1
+        b.lo clean_loop
+clean_order:
         dsb  sy
+        ldp  x29, x30, [sp], #16
+        ret
+
+// ---------------------------------------------------------------------------
+// record_state -- write the flight record into the phone's pstore
+//
+// WHERE: /reserved-memory/pstore_reserve_mem_region@0 in the live tree,
+// reg = <0xa0000000 0x00400000>.  It is plain RAM, so it survives a warm reset.  That is
+// the whole point: a bring-up can read the machine's register state straight back after
+// a reboot, with no UART cable and no working console.
+//
+// THE LAYOUT is fixed and little-endian, 128 bytes, so it can be decoded by anything --
+// a Python parser here, a hex editor, or a driver that knows nothing about this file:
+//
+//   0x00  magic          "MIA2LOG\0"            eight bytes, two words
+//   0x08  version        1                      the layout's version, not the shim's
+//   0x10  seq            1, 2, ...              which snapshot this is
+//   0x18  x0             the device tree pointer ABL passed
+//   0x20  x1             the second argument ABL passed
+//   0x28  current_el     CurrentEL
+//   0x30  sctlr_el1      SCTLR_EL1
+//   0x38  cntfrq_el0     the generic timer's frequency
+//   0x40  gicd_typer     GICD_TYPER  at 0x17a00004
+//   0x48  gicd_iidr      GICD_IIDR   at 0x17a00008
+//   0x50  uart_sr        MSM_UART_SR as found, BEFORE console_init
+//   0x58  console_dead   0 = the UARTDM took bytes, 1 = it never became ready
+//   0x60  dtb_magic      the raw u32 at x0 (0 if x0 was 0)
+//   0x68  (reserved, zero)
+//
+// WHY A SEQUENCE NUMBER: the record is written twice, and the second write overwrites
+// the first.  seq says how far the boot got -- 1 means it died between the screen and
+// the banner, 2 means it got at least as far as a working console attempt.  Without it,
+// a stale record from a previous boot and a fresh one from a boot that hung early look
+// identical.
+//
+// WHY THE WHOLE RECORD IS ZEROED FIRST: pstore is persistent, so a record left by a
+// previous layout would otherwise have its old fields read as if they were current ones.
+// Zeroing 128 bytes costs 32 instructions and removes an entire class of lie.
+//
+// WHAT IT DOES NOT PROVE: that this boot wrote it.  See the note in the header comment.
+record_state:
+        stp  x29, x30, [sp, #-16]!
+        mov  x29, sp
+
+        // Zero the record.  LOG_SIZE is 0x80, so 32 words.  x0 is the cursor and x1 the
+        // count; neither is the pstore pointer, which is x2 below.
+        movz x0, #0x0000
+        movk x0, #0xA000, lsl #16         // x0 = LOG_BASE
+        mov  x1, #LOG_SIZE / 4            // x1 = 32 words
+        movz w2, #0
+rec_zero:
+        str  w2, [x0], #4
+        subs x1, x1, #1
+        b.ne rec_zero
+
+        movz x2, #0x0000
+        movk x2, #0xA000, lsl #16         // x2 = LOG_BASE, the store pointer
+
+        // magic, "MIA2LOG\0" as two little-endian words:
+        //   0x3241494D -> bytes 4D 49 41 32 = "MIA2"
+        //   0x00474F4C -> bytes 4C 4F 47 00 = "LOG\0"
+        movz w0, #0x494D
+        movk w0, #0x3241, lsl #16
+        str  w0, [x2, #0x00]
+        movz w0, #0x4F4C
+        movk w0, #0x0047, lsl #16
+        str  w0, [x2, #0x04]
+
+        mov  w0, #1                      // version 1
+        str  w0, [x2, #0x08]
+
+        // seq, incremented on every call.  This is the field that makes two writes
+        // distinguishable after the fact.
+        adrp x3, log_seq
+        add  x3, x3, :lo12:log_seq
+        ldr  w0, [x3]
+        add  w0, w0, #1
+        str  w0, [x3]
+        str  w0, [x2, #0x10]
+
+        // The two arguments ABL passed, taken from the registers _start keeps them in.
+        // x19 and x20 are callee-saved and every routine below preserves them, so this
+        // is the same value the rest of the shim is working with -- not a copy that
+        // could have drifted.
+        mov  w0, w19
+        str  w0, [x2, #0x18]
+        mov  w0, w20
+        str  w0, [x2, #0x20]
+
+        mrs  x0, CurrentEL
+        str  w0, [x2, #0x28]
+        mrs  x0, sctlr_el1
+        str  w0, [x2, #0x30]
+        mrs  x0, cntfrq_el0
+        str  w0, [x2, #0x38]
+
+        // The distributor's identity, at the offsets the spec gives them.
+        movz x0, #0x0004
+        movk x0, #0x17A0, lsl #16         // x0 = GICD_TYPER
+        ldr  w0, [x0]
+        str  w0, [x2, #0x40]
+        movz x0, #0x0008
+        movk x0, #0x17A0, lsl #16         // x0 = GICD_IIDR
+        ldr  w0, [x0]
+        str  w0, [x2, #0x48]
+
+        // The console's status as ABL left it, which _start captured before
+        // console_init() wrote MSM_UART_CR.
+        adrp x3, uart_sr
+        add  x3, x3, :lo12:uart_sr
+        ldr  w0, [x3]
+        str  w0, [x2, #0x50]
+
+        adrp x3, console_dead
+        add  x3, x3, :lo12:console_dead
+        ldr  w0, [x3]
+        str  w0, [x2, #0x58]
+
+        // The first word of the device tree, raw -- big-endian on the wire, so a valid
+        // tree shows up here as 0xEDFE0DD0.  A null pointer is recorded as 0 rather than
+        // dereferenced, because a bring-up that dereferences a null device tree pointer
+        // has already lost.
+        cbz  x19, rec_dtb_zero
+        ldr  w0, [x19]
+        b    rec_dtb_store
+rec_dtb_zero:
+        movz w0, #0
+rec_dtb_store:
+        str  w0, [x2, #0x60]
+
+        // Make the record visible to the next boot: clean it to the point of coherency
+        // (only meaningful with the MMU and caches on) and order the stores.
+        movz x0, #0x0000
+        movk x0, #0xA000, lsl #16         // x0 = LOG_BASE
+        movz x1, #0x0080
+        movk x1, #0xA000, lsl #16         // x1 = LOG_BASE + LOG_SIZE
+        bl   clean_range
+
         ldp  x29, x30, [sp], #16
         ret
 
@@ -461,6 +679,28 @@ hex_loop:
         ldp  x29, x30, [sp], #16
         ret
 
+// printh -- print the NUL-terminated string at x0, then x1 as eight hex digits
+//
+// Every register the shim reports is printed the same way, and the old code spelled that
+// out three times over -- each time with its own chance to get the order wrong.  This is
+// the one place that says "a message, then a value, then a newline".
+printh:
+        stp  x29, x30, [sp, #-16]!
+        mov  x29, sp
+        stp  x19, x20, [sp, #-16]!
+        mov  x19, x0                      // the message
+        mov  x20, x1                      // the value
+        mov  x0, x19
+        bl   puts
+        mov  x0, x20
+        bl   puthex
+        adrp x0, msg_nl
+        add  x0, x0, :lo12:msg_nl
+        bl   puts
+        ldp  x19, x20, [sp], #16
+        ldp  x29, x30, [sp], #16
+        ret
+
 // hexdigit -- w0 in 0..15, w0 out as an ASCII character
 hexdigit:
         and  w0, w0, #0xF
@@ -473,10 +713,21 @@ hexdigit_done:
         ret
 
 // ---------------------------------------------------------------------------
-// The one piece of writable state the shim keeps.  It lives in the image, which the
-// bootloader loads into RAM, so it is writable -- and it is zero when the image is
-// loaded, which is exactly the "console has not failed yet" state.
+// The writable state the shim keeps.  It lives in the image, which the bootloader loads
+// into RAM, so it is writable -- and it is zero when the image is loaded, which is
+// exactly the "console has not failed yet" state.
 console_dead:   .word 0
+
+// MSM_UART_SR as ABL left it, captured by _start before console_init() writes
+// MSM_UART_CR.  It is kept here rather than in a register because the routines the shim
+// calls only preserve x19 and x20, and a value that has to outlive a call to puts() has
+// to live in memory.
+uart_sr:        .word 0
+
+// How many times record_state() has run: 1 for the snapshot after the screen is lit, 2
+// for the one after the banner.  It is written into the record as the seq field, so the
+// record says how far the boot got.
+log_seq:        .word 0
 
 // ---------------------------------------------------------------------------
 // The strings the shim prints.  Flat, after the code: Keystone assembles one stream.
@@ -487,6 +738,12 @@ msg_payload_ok: .asciz "  payload       XNUP, "
 msg_bytes:      .asciz " bytes, first entry '"
 msg_quote_nl:   .asciz "'\n"
 msg_nl:         .asciz "\n"
-msg_gic:        .asciz "  gic iidr      "
+msg_gic_type:   .asciz "  gic typer     "
+msg_gic_iidr:   .asciz "  gic iidr      "
 msg_timer:      .asciz "  cntfrq_el0    "
 msg_handoff:    .asciz "  handoff       tree, payload, gic, timer: all read\n"
+
+// The strings are byte-sized, so the image would otherwise end on an odd byte.  An arm64
+// Linux Image's image_size is a count of bytes a loader has to move, and a whole number
+// of words is what every consumer of that field assumes; `mia preflight` checks it.
+        .balign 4

@@ -109,6 +109,58 @@ class Framebuffer:
         return self.writes[-1][0] if self.writes else None
 
 
+class Pstore:
+    """The phone's pstore (ramoops) region: the one place that survives a warm reboot.
+
+    The live tree gives it as ``/reserved-memory/pstore_reserve_mem_region@0`` with
+    ``reg = <0xa0000000 0x00400000>`` -- 4 MiB of plain RAM.  On the phone this is where
+    the kernel's pstore/ramoops driver keeps crash records, and because it is RAM rather
+    than a register file, a warm reset does not clear it.
+
+    That is what makes it useful to a bring-up: the shim can leave a record here and the
+    next boot can read it back with no UART cable and no working console.  ``mia
+    flightlog`` decodes what the shim wrote.
+
+    The model stores what is written, which is the part that matters -- a test has to be
+    able to read the record back out.  It does not model ramoops' own console or ftrace
+    records, the ``pmsg`` and ``dmesg`` zones, or the kernel's pstore driver, because
+    nothing in this chain touches them.
+    """
+
+    BASE = 0xA0000000
+    SIZE = 0x00400000
+
+    def __init__(self) -> None:
+        self.mem = bytearray(self.SIZE)
+        self.writes = 0
+        self.first: Optional[int] = None
+        self.last: Optional[int] = None
+
+    def contains(self, address: int) -> bool:
+        return self.BASE <= address < self.BASE + self.SIZE
+
+    def write(self, address: int, value: int, size: int) -> None:
+        offset = address - self.BASE
+        # A store that runs off the end of the region is a bug in the writer, and
+        # silently truncating it would hide it.
+        if offset < 0 or offset + size > self.SIZE:
+            raise ValueError("write of %d bytes at offset %#x is outside pstore"
+                             % (size, offset))
+        mask = (1 << (size * 8)) - 1
+        self.mem[offset:offset + size] = (value & mask).to_bytes(size, "little")
+        self.writes += 1
+        if self.first is None:
+            self.first = address
+        self.last = address
+
+    def read_bytes(self, offset: int, size: int) -> bytes:
+        return bytes(self.mem[offset:offset + size])
+
+    def record(self, size: int) -> bytes:
+        """The first ``size`` bytes of the region, which is where the shim writes."""
+        return bytes(self.mem[:size])
+
+
 class Console:
     """BLSP1 UART2, an MSM UARTDM in PIO mode, modeled at its real register offsets.
 
@@ -260,20 +312,50 @@ class Gic:
     """A GICv3 distributor and redistributor, with the read-only identity registers.
 
     The boot chain reads the distributor's identity to prove the platform table's
-    address is the chip's.  The values here are a GIC-600's, which is what this chip's
-    interrupt controller behaves as; nothing else of the GIC is modelled, because the
-    shim does not need it and a model that half-works is worse than none.
+    address is the chip's.  Nothing else of the GIC is modelled, because the shim does
+    not need it and a model that half-works is worse than none.
+
+    The three identity registers are at their architectural offsets, from mainline
+    ``include/linux/irqchip/arm-gic-v3.h`` (torvalds/linux master, sha
+    ``ea5fd2374ebe022e93b0be5741a8f3c88385c82b``)::
+
+        GICD_CTLR  0x0000
+        GICD_TYPER 0x0004
+        GICD_IIDR  0x0008
+
+    This model used to answer ``DIST + 4`` with the IIDR, and ``vm/shim.S`` used to read
+    ``0x17a00004`` and call it GICD_IIDR -- so both agreed with each other and disagreed
+    with the chip.  The shim was printing GICD_TYPER under the label "gic iidr".  Nothing
+    caught it because the VM is the only thing that runs the shim, and the VM had the
+    same mistake.  That is worth remembering: a model that shares the code's error
+    validates nothing.
     """
 
     DIST = 0x17A00000
     REDIST = 0x17B00000
-    IIDR = 0x0102043B          # implementer 0x43B (ARM), variant 1, revision 2, product 4
-    CTR = 0x00000BFF           # 8 redistributors' worth of affinity bits
+
+    # GICD_CTLR at 0x0000: EnableGrp1, i.e. the distributor is running and group 1
+    # interrupts are delivered.  The shim does not read it; it is here because a model
+    # that answers two of the three identity registers is half a model.
+    CTLR = 0x00000002
+
+    # GICD_TYPER at 0x0004.  bits [4:0] are ITLinesNumber -- (SPI count / 32) - 1 -- and
+    # bits [9:5] are CPUNumber, the number of redistributors minus one.  0x1F is 1024
+    # SPIs and 7 is eight cores, which is this phone: 8 Kryo 260 cores, and the tree's
+    # interrupt controller is the distributor the platform table points at.
+    TYPER = 0x000000FF
+
+    # GICD_IIDR at 0x0008.  Implementer 0x3B is ARM's JEP106 code; the rest is a real
+    # ARM distributor's identity, not a made-up number, because a bring-up that reads
+    # this register is comparing it against the chip.
+    IIDR = 0x0102043B
 
     def read(self, address: int, size: int) -> Optional[int]:
         if address == self.DIST:
-            return self.CTR
+            return self.CTLR
         if address == self.DIST + 4:
+            return self.TYPER
+        if address == self.DIST + 8:
             return self.IIDR
         if self.DIST <= address < self.DIST + 0x10000:
             return 0
@@ -327,6 +409,7 @@ class Machine:
         self.uc = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         self.console = Console()
         self.framebuffer = Framebuffer()
+        self.pstore = Pstore()
         self.gic = Gic()
         self.timer = Timer()
         self.faults: List[str] = []
@@ -376,6 +459,19 @@ class Machine:
         if 0xA0000000 > fb_end:
             self._map(Region(fb_end, 0xA0000000 - fb_end, "ram",
                              "RAM above the splash framebuffer"))
+        # The pstore (ramoops) region, from /reserved-memory/pstore_reserve_mem_region@0
+        # in the live tree: 0xa0000000, 4 MiB.  It is its own kind because it is not
+        # general RAM -- it is the one place a warm reboot leaves data behind, and the
+        # flight recorder writes there.  Keeping it separate from "ram" is what lets a
+        # test tell "the shim wrote the flight log" from "the shim wrote some RAM".
+        if self.pstore.BASE >= fb_end:
+            self._map(Region(self.pstore.BASE, self.pstore.SIZE, "pstore",
+                             "pstore (ramoops, the flight log)"))
+        else:
+            # The tree's splash region ran past pstore, which would be a tree this model
+            # cannot represent.  Say so rather than mapping over the framebuffer.
+            self.notes.append("pstore at %#x overlaps the splash framebuffer ending at "
+                              "%#x; not mapped" % (self.pstore.BASE, fb_end))
         self._map(Region(self.PAYLOAD_BASE, 0x01000000, "ram",
                          "the payload window (PAYLOAD_BASE)"))
 
@@ -412,6 +508,9 @@ class Machine:
         if self.framebuffer.contains(address):
             self.framebuffer.write(address, value)
             return
+        if self.pstore.contains(address):
+            self.pstore.write(address, value, size)
+            return
         if Console.BASE <= address <= Console.BASE + 0xFFC:
             self.console.write(address, value)
             if self.console.halted:
@@ -425,6 +524,13 @@ class Machine:
                 return
 
     def _on_read(self, uc, access, address, size, value, user_data) -> None:
+        if self.pstore.contains(address):
+            # A read of the flight log has to return what was written, not whatever the
+            # RAM happened to hold: a driver reading its own record back is the case that
+            # matters, and zeroing it would make a correct reader look broken.
+            offset = address - self.pstore.BASE
+            uc.mem_write(address, self.pstore.read_bytes(offset, size))
+            return
         result = self.console.read(address, size)
         if result is None:
             result = self.gic.read(address, size)

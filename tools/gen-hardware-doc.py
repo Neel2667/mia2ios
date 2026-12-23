@@ -136,6 +136,12 @@ admitted unknown.
       "Three numbers for one node. Nothing in this repository writes to it, so nothing\n"
       "here depends on which is right -- but a driver that did would have to ask the\n"
       "phone.\n\n")
+    w("`pstore_reserve_mem_region` is the one node here that this repository *uses*. It is\n"
+      "plain RAM, so it survives a warm reset, which makes it the only place a bring-up\n"
+      "can leave data for the next boot to read without a UART cable. `vm/shim.S` writes\n"
+      "a 128-byte flight record at `%#x` and `mia flightlog` decodes it -- see\n"
+      "`docs/VM.md`.\n\n"
+      % JASMINE["live_reserved"]["pstore_reserve_mem_region"][0])
 
     w("### /proc/cmdline\n\n```\n")
     for key, value in JASMINE["cmdline"].items():

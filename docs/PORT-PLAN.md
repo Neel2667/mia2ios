@@ -7,6 +7,7 @@ the checks get progressively more expensive to fail — which is the point.
 M0  facts        the phone's own tree read, the boot-args derived      ./mia report
 M1  the shim     a shim that runs, on this phone's memory map           ./mia vm
                  **PROVEN ON REAL SILICON -- see M1 below**
+                 leaves a flight record in pstore for the next boot     ./mia vm --flightlog
 M2  preflight    every image checked before it is handed to fastboot    ./mia preflight
 M3  the loader   the XNU loader built for this board's platform table   (upstream)
 M4  the kernel   XNU built for SDM660, 4 KB pages, 8 cores              (upstream)
@@ -67,6 +68,32 @@ unpublished parts of upstream's tree) are unchanged.
 
 **Not done:** the shim does not start a loader, because there is no loader binary for
 this board. That is M3.
+
+### The flight record: what to read back when the screen stays black
+
+A bring-up fails silently more often than it fails loudly. The screen stays black, the UART
+prints nothing because its clock or its pads are not where the bootloader left them, and
+there is nothing left to look at. So the shim writes a 128-byte record into the phone's
+**pstore** at `0xa0000000` (`/reserved-memory/pstore_reserve_mem_region@0`, 4 MiB of plain
+RAM that survives a warm reset):
+
+* right after `paint_splash()`, and again after the banner — so a shim that dies anywhere
+  later still leaves something behind, and the record's `seq` field says how far it got;
+* holding `x0`/`x1` as ABL passed them, `CurrentEL`, `SCTLR_EL1`, `cntfrq_el0`,
+  `GICD_TYPER`, `GICD_IIDR`, `MSM_UART_SR` as found *before* `console_init`, `console_dead`,
+  and the device tree magic.
+
+`mia flightlog FILE` decodes a dump of that region. `console_dead` is the field that makes
+it worth having: `0` means the UARTDM actually accepted bytes, `1` means the bounded poll
+gave up — and with `1` the green bar is still painted, so the screen proves the code ran
+even when the console cannot.
+
+**Not yet proven on the phone.** The record is proven in the VM (written, read back, and
+correct with a stalled UART). That pstore really does survive a warm reboot *there*, and
+that a reboot after a failure leaves the record readable, is the next experiment and needs
+the device. Two limits to keep in mind: the record says *the last boot that reached
+`record_state()`*, not this boot, and a cold boot or power cycle clears it because it is
+RAM.
 
 ## M2 — preflight (done)
 

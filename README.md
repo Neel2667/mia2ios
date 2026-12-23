@@ -3,15 +3,21 @@
 **A bring-up toolchain for running XNU — and so iOS — on the Xiaomi Mi A2
 (`jasmine_sprout`, Qualcomm SDM660).**
 
-Nothing here has been run on the phone. This repository builds and checks the *first
-link* of the boot chain — the shim that Qualcomm's bootloader would start — and it boots
-that shim for real, on a virtual machine whose memory map is the Mi A2's own.
+**The shim has run on the phone.** `fastboot boot` produced a bright green bar on the
+Mi A2's LCD, with nothing written to storage — `paint_splash()` painting the splash
+framebuffer from bare-metal AArch64 code. That is the first link of the boot chain
+proven on real silicon, and it is also the whole of what is proven: nothing here boots
+XNU or iOS yet.
+
+This repository builds and checks that first link, and it boots it for real on a virtual
+machine whose memory map is the Mi A2's own.
 
 ```
 $ ./mia vm
 mia2ios boot shim: jasmine_sprout (SDM660)
   device tree   ok at 0000000084100000
-  payload       XNUP, 0000000000000408 bytes, first entry 'kernel'
+  payload       XNUP, 0000000000001370 bytes, first entry 'kernel'
+  gic typer     00000000000000ff
   gic iidr      000000000102043b
   cntfrq_el0    0000000003b9aca0
   handoff       tree, payload, gic, timer: all read
@@ -57,6 +63,7 @@ $ pip install -r requirements.txt
 $ ./mia doctor          # what this host needs
 $ ./mia report          # what the phone is, read out of its own device tree
 $ ./mia vm              # boot the shim
+$ ./mia vm --flightlog  # ... and show the record it leaves in the phone's pstore
 $ ./mia preflight       # check an image before it goes near the phone
 ```
 
@@ -78,8 +85,9 @@ Or `make all`, which runs all of it in order.
 | `mia bootimg` | build an Android boot image, header versions 0–4 |
 | `mia inspect FILE` | say what a blob is — boot image, payload, device tree, IMG3/IMG4, Mach-O, GPT — and what is in it |
 | `mia shim` | assemble `vm/shim.S` with Keystone, so no cross toolchain is needed |
-| `mia vm` | boot the shim in the bring-up VM |
-| `mia preflight` | thirty checks on an image before it is handed to `fastboot` |
+| `mia vm` | boot the shim in the bring-up VM, and `--flightlog` to show the record it leaves in pstore |
+| `mia flightlog FILE` | decode the flight record the shim wrote into the phone's pstore, so real register state can be read back after a warm reboot |
+| `mia preflight` | forty-one checks on an image before it is handed to `fastboot` |
 
 ## What it would take to actually boot iOS on this phone
 
@@ -141,6 +149,44 @@ the aDSP's own block (0x85600000-0x95000000); the kernel must never touch it
 
 On the phone the same write produces no error at all. It corrupts the modem.
 [`docs/VM.md`](docs/VM.md) states precisely what the VM can and cannot prove.
+
+## The flight log: reading the phone back without a UART cable
+
+A bring-up usually fails silently. The screen stays black, the UART prints nothing because
+its clock or its pads are not where the bootloader left them, and the only thing left is to
+guess. The shim writes a 128-byte record into the phone's **pstore** instead:
+
+```
+$ ./mia vm --flightlog
+flight record at offset 0x0
+  version        1
+  seq            2   (the snapshot taken after the banner, so console_dead reflects a real attempt to transmit)
+  x0             0x84100000   the device tree pointer ABL passed
+  x1             0xf0000000   the second argument ABL passed
+  CurrentEL      EL1   (4)
+  SCTLR_EL1      0x00c50838
+  cntfrq_el0     62500000
+  GICD_TYPER     0x000000ff   (1024 SPIs, 8 CPUs)
+  GICD_IIDR      0x0102043b
+  UART_SR        0x0000000c   (TX_READY TX_EMPTY)
+  console_dead   0        the UARTDM accepted bytes
+  dtb_magic      0xedfe0dd0 -> 0xd00dfeed   a valid FDT
+```
+
+`/reserved-memory/pstore_reserve_mem_region@0` is `0xa0000000` of 4 MiB of **plain RAM**,
+so it survives a warm reset. That is the whole trick: paint the screen, write the registers
+down, reboot, and read them back with no cable and no working console. `mia flightlog
+FILE` decodes a dump of that region, and searches for the magic rather than assuming an
+offset.
+
+Two things it does **not** prove, and they are worth knowing before you trust it:
+
+* It records the **last boot that reached `record_state()`**, not this boot. A boot that
+  died before the shim ran leaves the previous record in place, and the `seq` field is the
+  only hint. A cold boot or a power cycle clears it entirely, because it is RAM.
+* `console_dead = 1` means the bounded poll on `MSM_UART_SR.TX_READY` gave up. That is
+  evidence the UART was not accepting characters — it is not proof the console is broken,
+  because the poll is deliberately short so a dead UART cannot wedge the shim.
 
 ## What `mia preflight` reports today
 
