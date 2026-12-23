@@ -448,6 +448,105 @@ class VmTest(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("FATAL: bad magic", result.console)
 
+    # ---- the console is an MSM UARTDM, not a PL011 -------------------------
+    # The device tree calls this node qcom,msm-uartdm-v1.4, whose transmit FIFO is at
+    # 0x70 and which counts characters through NCF_TX.  The old shim wrote the character
+    # straight to the base address, which on a real UARTDM is MSM_UART_MR1 -- a mode
+    # register.  These tests pin both halves of that down.
+
+    def test_the_device_tree_says_uartdm(self):
+        # The register offsets the shim uses are only right if the tree really does
+        # describe a UARTDM, so the test asserts the node rather than trusting the code.
+        from mia import fdt as fdt_mod
+        tree = fdt_mod.Fdt.parse(self.dtb)
+        node = tree.find("/soc/serial@0c170000")
+        self.assertIsNotNone(node, "the console node the shim targets is missing")
+        self.assertIn("qcom,msm-uartdm-v1.4", node.stringlist("compatible"))
+        self.assertEqual(node.u32("reg", 0), 0x0C170000)
+        self.assertEqual(node.u32("reg", 1), 0x1000)
+        self.assertEqual(node.string("status"), "ok")
+
+    def test_the_pl011_base_offset_prints_nothing(self):
+        """The negative test: a PL011-style write at the base emits no console output."""
+        pl011_style = shim_mod.assemble("""
+                movz x1, #0x0000
+                movk x1, #0x0C17, lsl #16         // x1 = 0x0c170000, the base
+                movz w0, #0x41                    // 'A'
+                str  w0, [x1]                     // the old shortcut: no offset
+                movz x1, #0x0004
+                movk x1, #0x0C17, lsl #16
+                str  w0, [x1]                     // stop the VM
+        """)
+        result = self._boot(shim=pl011_style)
+        self.assertEqual(result.console, "", "a base-address write must not print")
+        self.assertTrue(any("not a modeled UARTDM register" in f for f in result.faults),
+                        result.faults)
+
+    def test_the_model_reports_a_base_address_write(self):
+        from mia.vm.machine import Console
+        console = Console()
+        console.write(Console.BASE, 0x41)
+        self.assertEqual(console.text, "")
+        self.assertTrue(any("not a modeled UARTDM register" in w for w in
+                            console.unknown_writes), console.unknown_writes)
+
+    def test_a_character_needs_the_whole_sequence(self):
+        """Each step is required: DM mode, TX enabled, NCF_TX, then the FIFO write."""
+        from mia.vm.machine import Console
+        base = Console.BASE
+
+        # With the transmitter off, a FIFO write is refused outright.
+        console = Console()
+        console.write(base + Console.TF, 0x41)
+        self.assertEqual(console.text, "")
+        self.assertTrue(any("transmitter disabled" in w for w in console.unknown_writes),
+                        console.unknown_writes)
+
+        # Transmitter on but no character count: still nothing.
+        console = Console()
+        console.write(base + Console.CR, Console.CR_TX_EN)
+        console.write(base + Console.DMEN, 1)
+        console.write(base + Console.TF, 0x41)
+        self.assertEqual(console.text, "")
+        self.assertTrue(any("NCF_TX" in w for w in console.unknown_writes),
+                        console.unknown_writes)
+
+        # Transmitter disabled: still nothing.
+        console = Console()
+        console.write(base + Console.NCF_TX, 1)
+        console.write(base + Console.TF, 0x41)
+        self.assertEqual(console.text, "")
+        self.assertTrue(any("transmitter disabled" in w for w in console.unknown_writes),
+                        console.unknown_writes)
+
+        # The whole sequence: one character.
+        console = Console()
+        console.write(base + Console.DMEN, 1)
+        console.write(base + Console.CR, Console.CR_TX_EN)
+        console.write(base + Console.NCF_TX, 1)
+        console.write(base + Console.TF, 0x41)
+        self.assertEqual(console.text, "A")
+        self.assertEqual(console.unknown_writes, [])
+
+    def test_the_status_register_is_readable(self):
+        from mia.vm.machine import Console
+        console = Console()
+        status = console.read(Console.BASE + Console.SR, 4)
+        self.assertEqual(status, Console.SR_TXRDY | Console.SR_TXEMT)
+        self.assertEqual(console.read(Console.BASE + Console.NCF_TX, 4), 0)
+
+    def test_the_shim_uses_the_uartdm_offsets(self):
+        """The assembled shim must address 0x70 and 0x40, not the base, for output."""
+        blob = shim_mod.build(SHIM_SRC)
+        text = shim_mod.disassemble(blob)
+        self.assertIn("[x1, #0x70]", text, "the shim must write UARTDM_TF at 0x70")
+        self.assertIn("[x1, #0x40]", text, "the shim must write UARTDM_NCF_TX at 0x40")
+        self.assertIn("[x1, #8]", text, "the shim must read MSM_UART_SR at 0x08")
+        # The only write with no offset left in the image is the halt word at
+        # 0x0c170004; the character itself must go through the 0x70 FIFO.
+        self.assertEqual(text.count("str      w0, [x1]\n"), 1,
+                         "the character must not be written at the base address")
+
     def test_rejects_a_tree_with_a_bad_magic(self):
         machine = Machine(hw=self.hw)
         machine.load(self.shim, b"\0" * len(self.dtb), self.payload)
