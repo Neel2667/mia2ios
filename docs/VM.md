@@ -66,9 +66,10 @@ The addresses are not QEMU's `virt` machine's. They are the Mi A2's, read out of
   `qcom,msm-uartdm-v1.4` at 0x0c170000, so the VM models an MSM UARTDM at mainline
   Linux's register offsets (`SR` 0x08, `CR` 0x10, `DMEN` 0x3C, `NCF_TX` 0x40, `TF` 0x70),
   taken from `drivers/tty/serial/msm_serial.c`. A character only appears on the console
-  after `DMEN` is set, `CR.TX_ENABLE` is set, `NCF_TX` counts it, and it is written to
-  `TF`; a write at the base address -- the old PL011 shortcut -- prints nothing and is
-  reported. **What is still not modeled:** the baud rate, the TLMM pinmux, the core and
+  after `DMEN` is **zero** (PIO/FIFO mode -- bit 0 of that register is
+  `UARTDM_DMEN_TX_DM_ENABLE`, so setting it would switch the transmitter to DMA),
+  `CR.TX_ENABLE` is set, `NCF_TX` counts it, and it is written to `TF`; a write at the
+  base address -- the old PL011 shortcut -- prints nothing and is reported. **What is still not modeled:** the baud rate, the TLMM pinmux, the core and
   iface clocks, the RX path, the FIFO's real depth, and the interrupts. On the phone
   those are the bootloader's job (XBL, then ABL through UEFI `QcomMsmSerialDxe`) and are
   already done before the shim is entered, so the shim's `console_init` only re-asserts

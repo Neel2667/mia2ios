@@ -63,7 +63,7 @@ class Region:
 
 
 class Console:
-    """BLSP1 UART2, an MSM UARTDM, modeled at its real register offsets.
+    """BLSP1 UART2, an MSM UARTDM in PIO mode, modeled at its real register offsets.
 
     The phone's console is not a PL011.  ``tests/fixtures/jasmine_sprout-vendor.dtb`` gives
     it as ``/soc/serial@0c170000``, compatible ``qcom,msm-uartdm-v1.4``, a 4 KiB register
@@ -79,15 +79,24 @@ class Console:
     =========  ============  =========================================================
     0x08       MSM_UART_SR   read-only status: TX_READY and TX_EMPTY are always set
     0x10       MSM_UART_CR   control; TX_ENABLE (BIT 2) is latched
-    0x3C       UARTDM_DMEN   DM mode enable; latched, must be 1 to transmit
+    0x3C       UARTDM_DMEN   DMA enables; must be 0 for the PIO path this driver uses
     0x40       UARTDM_NCF_TX the number of characters about to be written
-    0x70       UARTDM_TF     each write emits its low byte, if NCF_TX allows it
+    0x70       UARTDM_TF     each write emits its low byte, if the mode allows it
     0x0C170004 (VM only)     writing here stops the machine, as it always did
     =========  ============  =========================================================
 
     Writing to 0x0c170000 itself is *not* a character: that offset is MSM_UART_MR1, a mode
     register.  A PL011-style driver writing there gets silence, which is the point of this
     model -- the old shortcut made the wrong driver look right.
+
+    **UARTDM_DMEN is a set of DMA enables, not a "DM mode" flag.**  Bit 0 is
+    ``UARTDM_DMEN_TX_DM_ENABLE`` and bit 2 is ``UARTDM_DMEN_TX_BAM_ENABLE``.  Mainline's own
+    early console for this compatible string writes 0 to it
+    (``msm_serial_early_console_setup_dm()``: "Disable DM / single-character modes"), and
+    so does ``msm_reset()`` before it resets the transmitter.  This driver polls the FIFO
+    itself, so it needs PIO mode: a model that accepted ``DMEN = 1`` would have let the
+    shim turn on TX DMA and reconfigure a live ABL/UEFI console out from under the
+    bootloader.
 
     Not modeled, and said so rather than silently faked: the baud rate, the TLMM pinmux, the
     core and iface clocks, the RX path, the FIFO's real depth, and the interrupts.  On the
@@ -107,6 +116,13 @@ class Console:
     SR_TXRDY = 0x0004          # MSM_UART_SR_TX_READY  = BIT(2)
     SR_TXEMT = 0x0008          # MSM_UART_SR_TX_EMPTY  = BIT(3)
     CR_TX_EN = 0x0004          # MSM_UART_CR_TX_ENABLE = BIT(2)
+
+    # UARTDM_DMEN's bits: all of them are DMA enables.
+    DMEN_TX_DMA = 0x0001       # UARTDM_DMEN_TX_DM_ENABLE = BIT(0)
+    DMEN_RX_DMA = 0x0002       # UARTDM_DMEN_RX_DM_ENABLE = BIT(1)
+    DMEN_TX_BAM = 0x0004       # UARTDM_DMEN_TX_BAM_ENABLE = BIT(2)
+    DMEN_RX_BAM = 0x0008       # UARTDM_DMEN_RX_BAM_ENABLE = BIT(3)
+    DMA_BITS = DMEN_TX_DMA | DMEN_RX_DMA | DMEN_TX_BAM | DMEN_RX_BAM
 
     def __init__(self) -> None:
         self.chars: List[str] = []
@@ -142,7 +158,7 @@ class Console:
             return
         off = address - self.BASE
         if off == self.DMEN:
-            self.dmen = value & 1
+            self.dmen = value & 0xFFFFFFFF
             return
         if off == self.CR:
             self.cr = value
@@ -156,9 +172,11 @@ class Console:
                     "UARTDM_TF written with the transmitter disabled (MSM_UART_CR=%#x)"
                     % self.cr)
                 return
-            if not self.dmen:
+            if self.dmen & self.DMA_BITS:
                 self.unknown_writes.append(
-                    "UARTDM_TF written with UARTDM_DMEN=0 (legacy mode, not DM mode)")
+                    "UARTDM_TF written with UARTDM_DMEN=%#x: bit 0 is "
+                    "UARTDM_DMEN_TX_DM_ENABLE, so this is the TX DMA path, not PIO. "
+                    "putc() polls the FIFO, so DM mode has to be off" % self.dmen)
                 return
             if self.ncf_tx == 0:
                 self.unknown_writes.append(
@@ -179,7 +197,8 @@ class Console:
 
     @property
     def transmitting(self) -> bool:
-        return bool(self.cr & self.CR_TX_EN) and bool(self.dmen)
+        """True when a character written to TF would actually leave the chip."""
+        return (bool(self.cr & self.CR_TX_EN) and not (self.dmen & self.DMA_BITS))
 
 
 class Gic:
@@ -414,7 +433,7 @@ class Machine:
         reached_handoff = "handoff" in self.console.text
         faults = list(self.faults) + list(self.console.unknown_writes)
         return MachineResult(
-            ok=not self.faults and self.console.halted and reached_handoff,
+            ok=not faults and self.console.halted and reached_handoff,
             console=self.console.text,
             instructions=self.instructions,
             reached_handoff=reached_handoff,

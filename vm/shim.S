@@ -71,6 +71,9 @@
         //   UARTDM_TF 0x0070  UARTDM_NCF_TX 0x40  UARTDM_DMEN 0x3C  UARTDM_RXFS 0x50
         //   MSM_UART_SR 0x0008  MSM_UART_CR 0x0010  MSM_UART_TF 0x000C (non-DM FIFO)
         // and the status bits MSM_UART_SR_TX_READY = BIT(2), TX_EMPTY = BIT(3).
+        // UARTDM_DMEN's bits are DMA enables, not a "DM mode" flag: BIT(0) is
+        // UARTDM_DMEN_TX_DM_ENABLE and BIT(2) is UARTDM_DMEN_TX_BAM_ENABLE.  Writing 0
+        // is the PIO/FIFO path this driver uses; see console_init below.
         //
         // What this shim does NOT do, and why: it does not set the baud rate, does not
         // program the TLMM pinmux, and does not enable the core/iface clocks.  On the phone
@@ -82,12 +85,15 @@
         .equ UART_BASE,   0x0C170000      // BLSP1 UART2, from the device tree
         .equ UART_SR,     0x0008          // MSM_UART_SR: status
         .equ UART_CR,     0x0010          // MSM_UART_CR: control
-        .equ UART_DMEN,   0x003C          // UARTDM_DMEN: DM mode enable
+        .equ UART_DMEN,   0x003C          // UARTDM_DMEN: DMA-mode enables (all 0 = PIO)
         .equ UART_NCF_TX, 0x0040          // UARTDM_NCF_TX: characters to transmit
         .equ UART_TF,     0x0070          // UARTDM_TF: transmit FIFO (not 0x0C)
         .equ SR_TXRDY,    0x0004          // MSM_UART_SR_TX_READY = BIT(2)
         .equ SR_TXEMT,    0x0008          // MSM_UART_SR_TX_EMPTY = BIT(3)
         .equ CR_TX_EN,    0x0004          // MSM_UART_CR_TX_ENABLE = BIT(2)
+        .equ CR_RESET_RX, 0x0010          // MSM_UART_CR_CMD_RESET_RX = (1 << 4)
+        .equ CR_RESET_TX, 0x0020          // MSM_UART_CR_CMD_RESET_TX = (2 << 4)
+        .equ DMEN_TX_DMA, 0x0001          // UARTDM_DMEN_TX_DM_ENABLE = BIT(0): DMA, not PIO
         .equ UART_HALT,   0x0C170004      // VM-only: writing here stops the machine
         .equ GICD_IIDR,  0x17A00004      // GICv3 distributor implementer/identity
         .equ FDT_MAGIC,  0xD00DFEED
@@ -223,19 +229,38 @@ halt:
 // ---------------------------------------------------------------------------
 // console_init -- put the UART into the mode this driver expects
 //
-// Only the two registers this driver depends on are touched.  Both are already programmed
-// by the time the bootloader jumps here on real hardware (see the note above); writing them
-// again is idempotent and makes the shim self-contained when it is entered without a full
+// This is mainline's own early-console setup for qcom,msm-uartdm, in the same order
+// (msm_serial_early_console_setup_dm() in drivers/tty/serial/msm_serial.c):
+//
+//	msm_write(port, 0, UARTDM_DMEN);                    /* Disable DM / single-char */
+//	msm_write(port, MSM_UART_CR_CMD_RESET_RX, MSM_UART_CR);
+//	msm_write(port, MSM_UART_CR_CMD_RESET_TX, MSM_UART_CR);
+//	msm_write(port, MSM_UART_CR_TX_ENABLE, MSM_UART_CR);
+//
+// Writing 0 to UARTDM_DMEN is the important part.  Bit 0 of that register is
+// UARTDM_DMEN_TX_DM_ENABLE: setting it turns on TX *DMA*, which is not what this driver
+// uses.  putc() below is the PIO path -- it polls the FIFO and writes UARTDM_TF itself --
+// so DM mode has to be OFF.  Enabling it here would reconfigure a live ABL/UEFI console
+// out from under the bootloader, which is exactly the kind of change that costs a
+// bring-up day on real silicon.
+//
+// Only these registers are touched.  All of them are already programmed by the time the
+// bootloader jumps here on real hardware (see the note above); writing them again is
+// idempotent and makes the shim self-contained when it is entered without a full
 // bootloader, which is the case the VM exercises.
 console_init:
         stp  x29, x30, [sp, #-16]!
         mov  x29, sp
         movz x0, #0x0000
         movk x0, #0x0C17, lsl #16         // x0 = UART_BASE
-        mov  w1, #1
-        str  w1, [x0, #UART_DMEN]         // UARTDM_DMEN = 1: DM mode
+        mov  w1, #0
+        str  w1, [x0, #UART_DMEN]         // UARTDM_DMEN = 0: PIO/FIFO mode, DMA off
+        mov  w1, #CR_RESET_RX
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = CMD_RESET_RX (1 << 4)
+        mov  w1, #CR_RESET_TX
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = CMD_RESET_TX (2 << 4)
         mov  w1, #CR_TX_EN
-        str  w1, [x0, #UART_CR]           // MSM_UART_CR = TX_ENABLE
+        str  w1, [x0, #UART_CR]           // MSM_UART_CR = TX_ENABLE (BIT 2)
         ldp  x29, x30, [sp], #16
         ret
 

@@ -69,7 +69,9 @@ the VM in these ways, which the code comments and `docs/VM.md` state:
   and is reported. **Not modeled:** the baud rate, the TLMM pinmux, the core/iface
   clocks, RX, the FIFO depth and the interrupts; on the phone XBL then ABL (through UEFI
   `QcomMsmSerialDxe`) set all of those before jumping to the shim, and `console_init`
-  only re-asserts `DMEN` and `CR.TX_ENABLE`.
+  only re-asserts what its own driver needs: `UARTDM_DMEN = 0` (PIO mode -- bit 0 is
+  `UARTDM_DMEN_TX_DM_ENABLE`, so writing 1 would turn on TX *DMA*), then
+  `CMD_RESET_RX`, `CMD_RESET_TX` and `TX_ENABLE`, in mainline's order.
 * The VM models only the GIC's read-only identification registers. A real GICv3 needs its
   distributor and redistributors configured before an interrupt can be taken.
 * The VM's `cntfrq_el0` is Unicorn's 62.5 MHz, not the phone's 19.2 MHz.
