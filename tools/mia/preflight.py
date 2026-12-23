@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 
 from .bootimg import BootImage, kernel_is_arm64, shim_target
 from .hwmap import (JASMINE, REFERENCE, HardwareMap, boot_args, cmdline_len, deltas,
-                    ram_window)
+                    ram_bank_of, ram_window)
 from .payload import PAYLOAD_BASE, PAYLOAD_MAX, Payload
 
 ERROR, WARNING, NOTE, OK = "error", "warning", "note", "ok"
@@ -84,16 +84,20 @@ def check_payload_placement(hw: HardwareMap, payload_size: int,
     """Is the payload where the loader will look for it, and is that place safe?
 
     ``xnuloader`` puts ``PAYLOAD_BASE`` at 0xF0000000 and the boot shim copies the
-    payload there.  On this phone the RAM is 4 GiB at 0x80000000, so the address is
-    **inside** the RAM -- but it is not near the top of it, and it is not "the last
-    16 MiB".  It sits 2.25 GiB below the top of the RAM, in the lower of the two banks.
+    payload there.  On this phone the RAM is 0x80000000-0x17E4C0000 in two banks, so the
+    address is **inside** the RAM -- but it is not near the top of it, and it is not "the
+    last 16 MiB".  It sits in the first bank, 0x80000000-0x100000000.
 
     An earlier version of this check described it as "the last 16 MiB of the RAM", which
-    is wrong twice over: the last 16 MiB of this phone's RAM is 0x17F000000-0x180000000,
+    is wrong twice over: the last 16 MiB of this phone's RAM is 0x17D4C0000-0x17E4C0000,
     and the loader never hands the kernel the top of the RAM anyway -- it splits the
     largest free block around the payload reservation.  What makes the address safe is
     that split, so this check reports the geometry and then verifies the split
     (:func:`check_payload_carveout`) rather than treating the address as a fault.
+
+    The bank is computed from the phone's real two-bank layout, not from a halving of
+    the total: the banks are 0x80000000-0x100000000 and 0x100000000-0x17E4C0000, and the
+    second one needs a 64-bit DMA mask.
     """
     report = report or Report()
     ram_base, ram_size, ram_source = ram_window(hw)
@@ -106,24 +110,24 @@ def check_payload_placement(hw: HardwareMap, payload_size: int,
                    % (payload_base, ram_base, ram_end))
         return report
 
-    # Where the address actually is, computed rather than asserted.
-    bank_size = ram_size // 2 if ram_size % 2 == 0 else ram_size
-    in_lower = payload_base < ram_base + bank_size
+    # Where the address actually is, computed rather than asserted.  The bank comes from
+    # the phone's real two-bank layout, not from halving the total.
+    bank = ram_bank_of(payload_base)
+    in_first_bank = bank is not None and bank[0] == JASMINE["ram_base"]
     below_top = ram_end - payload_base
     report.add(
         NOTE, "payload placement",
         "%#x is inside this phone's RAM, %s below its top" % (payload_base, _gib(below_top)),
         "  RAM          %#010x - %#010x  (%s, %s)\n"
         "  payload      %#010x - %#010x  (%d bytes)\n"
-        "  the address is in the %s half of the RAM (%s)\n"
+        "  the address is in bank %d of 2 (%s)\n"
         "  it is %s below the top of the RAM; the top 16 MiB would be %#x-%#x\n"
         "The loader splits the largest free block around the payload reservation, so the\n"
         "kernel's window does not cover it.  That split is what has to be verified -- see\n"
         "the payload carve-out check."
         % (ram_base, ram_end, _gib(ram_size), ram_source, payload_base, end, payload_size,
-           "lower" if in_lower else "upper",
-           "%#x-%#x" % (ram_base, ram_base + bank_size) if in_lower
-           else "%#x-%#x" % (ram_base + bank_size, ram_end),
+           1 if in_first_bank else 2,
+           "%#x-%#x" % (bank[0], bank[0] + bank[1]) if bank else "outside both banks",
            _gib(below_top), ram_end - (1 << 24), ram_end))
 
     if end > ram_end:

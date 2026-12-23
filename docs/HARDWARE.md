@@ -21,13 +21,14 @@ admitted unknown.
 | Board | `jasmine_sprout` |
 | SoC | SDM660 (Snapdragon 660), `qcom,msm-id` = 0x13d (317) |
 | CPU | 8 cores: `0x0`, `0x1`, `0x2`, `0x3`, `0x64`, `0x65`, `0x66`, `0x67` |
-| RAM | 0x80000000, 4 GiB -- **not in the tree**; the bootloader fills `/memory` |
+| RAM | 0x80000000, 4068.75 MiB in 2 banks, ending `0x17e4c0000` |
 | Storage | eMMC (SDHC1) |
 | GPU | Adreno 512 (A5xx), chip id 0x05010200 |
 | Touch | Synaptics TCM on I2C1 (0x20), or Novatek NVT on I2C1 (0x62) |
 | Wi-Fi / BT | WCN3990 |
 | PMIC | PM660 + PM660L |
 | Modem IPC | glink SMEM transport (no IPCC, no AOSS, no command DB) |
+| Display panel | `qcom,mdss_dsi_nt36672_jdi_fhd_video` (video, single DSI, config0) |
 
 ## 2. The blocks, and where the tree says they are
 
@@ -65,7 +66,7 @@ admitted unknown.
 | console UART | `0xc170000` | `0x1000` | 108 | `/soc/serial@0c170000` |
 | I2C1 (the touch's bus) | `0xc175000` | `0x600` | 95 | `/soc/i2c@c175000` |
 | TLMM (GPIO) | `0x3000000` | `0xc00000` | 208 | `/soc/pinctrl@03000000` |
-| the PMICs | -- | -- | -- | `qcom,pm660@0, qcom,pm660@1, qcom,pm660l@2, qcom,pm660l@3` |
+| the PMICs | `0x0` | `0x0` | -- | `qcom,pm660@0, qcom,pm660@1, qcom,pm660l@2, qcom,pm660l@3` |
 
 ## 3. What the tree says this chip does *not* have
 
@@ -118,7 +119,62 @@ Omitted, because this chip has no such block:
 - `soc_ipcc`: no IPCC on this chip: the IPC to the modem is the glink SMEM transport
 - `soc_aoss`: no AOSS mailbox on this chip
 
-## 6. What differs from the reference phone
+## 6. What the phone itself says (the live tree)
+
+Sections 1-5 are read out of the fixture tree, `jasmine_sprout-vendor.dtb`. The phone as it runs today is
+a different kernel, so its own tree was read off the device on 2026-12-23
+(`/sys/firmware/devicetree/base/`, commit `48b4f3e`,
+`4.4.250-Xiaomi_SDM660-LA.UM.8.2.r1-06200+`, Ubuntu Touch / Halium 9). Where the
+two differ, both are recorded.
+
+### /memory/reg
+
+| Bank | Base | Size | Ends |
+|---|---|---|---|
+| 0 | `0x80000000` | `0x80000000` | `0x100000000` |
+| 1 | `0x100000000` | `0x7e4c0000` | `0x17e4c0000` |
+
+The banks are contiguous, but the top `0x1b40000` (27.25 MiB) of the nominal 4 GiB
+window is absent: the total is `0xfe4c0000`, not `0x100000000`. `MemTotal: 3819400 kB` is 338.87 MiB less than
+the total, which is the firmware and carve-out memory the kernel does not count.
+
+### /reserved-memory/
+
+The seven secure regions and the splash region in the fixture tree match the live
+tree exactly, which is what `mia vm` relies on. Of the two further reserved nodes,
+one matches and one does not:
+
+| Node | Fixture tree | Live tree |
+|---|---|---|
+| `dfps_data_mem` | `0x9f800000`, `0x1000` | `0x9f8ff000`, `0x1000` |
+| `pstore_reserve_mem_region` | `0xa0000000`, `0x400000` | `0xa0000000`, `0x400000` |
+
+`dfps_data_mem` is worth spelling out: the live node is *named*
+`@0x9f7ff000` but its `reg` is `0x9f8ff000`, and the fixture says `0x9f800000`.
+Three numbers for one node. Nothing in this repository writes to it, so nothing
+here depends on which is right -- but a driver that did would have to ask the
+phone.
+
+### /proc/cmdline
+
+```
+earlycon=msm_serial_dm,0xc170000
+androidboot.console=ttyMSM0
+androidboot.bootdevice=c0c4000.sdhci
+androidboot.usbcontroller=a800000.dwc3
+androidboot.fpsensor=gdx
+hwc=India
+hwversion=2.11.0
+hwlevel=MP
+slot_suffix=_a
+verifiedbootstate=orange
+```
+
+`earlycon=msm_serial_dm,0xc170000` confirms the console address this repository
+already drives, and names the driver: `msm_serial_dm`, the UARTDM PIO path in
+mainline `drivers/tty/serial/msm_serial.c` that `vm/shim.S` follows.
+
+## 7. What differs from the reference phone
 
 The common kernel's drivers were written for `redwood` (SC7280 (Snapdragon 778G)). These are the differences, and what each one costs.
 
@@ -139,8 +195,8 @@ The common kernel's drivers were written for `redwood` (SC7280 (Snapdragon 778G)
 
 `value` = a boot-argument or a platform-table entry can carry it. `block` = a different kind of hardware block. `driver` = different hardware, so new code.
 
-## 7. What the tree cannot tell you
+## 8. What the tree cannot tell you
 
-- the tree states the preferred panel interface ('dsi') but not which panel this phone has: 28 candidate panel nodes. Read the panel off the phone's live device tree before writing down the framebuffer's geometry.
-- /memory is the zero-filled placeholder the bootloader fills. The RAM base is not in the tree -- it comes from the firmware's PlatformMemoryMapLib (0x80000000 for this chip).
-
+- the fixture tree states the preferred panel interface ('dsi') but not which panel this phone has: 28 candidate panel nodes. The phone's live tree names exactly one -- qcom,mdss_dsi_nt36672_jdi_fhd_video (video mode, single DSI, config0) -- which is the answer to use, and it is recorded in JASMINE['panel'] rather than guessed from the candidates.
+- /memory in the FIXTURE tree is the zero-filled placeholder the bootloader fills, so the fixture does not state the RAM. The phone's LIVE tree does: /memory/reg there has two banks, 0x80000000 of 0x80000000 and 0x100000000 of 0x7e4c0000, totalling 0xfe4c0000 and ending at 0x17e4c0000 -- the top 27.25 MiB of the nominal 4 GiB window is absent. Those live values are in JASMINE, and they are what ram_window() returns.
+- the kernel's GIC_INTID_VTIMER is 27 (PPI 11), but /soc/timer names PPIs 0, 1, 2, 3 (INTIDs 16, 17, 18, 19): 27 is not among them. The EL1 virtual timer is PPI 3, INTID 19.

@@ -25,6 +25,13 @@ on a Unicorn CPU, against a memory map built from the Mi A2's own device tree.
 The addresses are not QEMU's `virt` machine's. They are the Mi A2's, read out of
 `tests/fixtures/jasmine_sprout-vendor.dtb` by `mia hwmap`.
 
+**The RAM the VM maps is a subset of the phone's.** The live tree's `/memory/reg` has two
+banks, `0x80000000`-`0x100000000` and `0x100000000`-`0x17E4C0000`, totalling `0xFE4C0000`
+(4068.75 MiB) — the top 27.25 MiB of the nominal 4 GiB window is absent. The VM maps
+`0x80000000`-`0xA0000000` plus the payload window, because that is all the shim touches.
+An address in the second bank, or above `0xA0000000` generally, is **not** mapped here and
+would fault, which is a limit of the VM and not a fact about the phone.
+
 ## What it proves
 
 1. **The shim is real code that runs.** Unicorn executes it; nothing is simulated at the

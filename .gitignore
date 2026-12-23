@@ -16,6 +16,10 @@ build/
 *.o
 *.bin
 !vm/shim.S
+# A 5-byte placeholder ramdisk is a test fixture, not build output.  The boot image must
+# carry a non-empty ramdisk or ABL rejects it outright, so the image tests need one and
+# they cannot depend on the build having produced it.
+!tests/fixtures/noop-ramdisk.bin
 
 # Python
 __pycache__/

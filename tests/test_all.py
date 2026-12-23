@@ -39,7 +39,7 @@ from mia import preflight as preflight_mod      # noqa: E402
 from mia.preflight import Report                 # noqa: E402
 from mia import shim as shim_mod                # noqa: E402
 from mia.hwmap import (JASMINE, REFERENCE, boot_args, build_map,  # noqa: E402
-                       deltas, secure_regions)
+                       deltas, ram_bank_of, ram_total, secure_regions)
 from mia.vm.machine import Machine              # noqa: E402
 
 DTB = os.path.join(REPO, "tests", "fixtures", "jasmine_sprout-vendor.dtb")
@@ -342,6 +342,264 @@ class BootImageTest(unittest.TestCase):
 
     def test_shim_target(self):
         self.assertEqual(bootimg_mod.shim_target(self.kernel), (0x9FC00000, 0x400000))
+
+
+# --------------------------------------------------------------------------
+class LiveFactsTest(unittest.TestCase):
+    """The facts read off the phone itself, not out of the fixture tree.
+
+    The fixture tree is jasmine-q-oss (kernel 4.4.192). The phone as it runs is Ubuntu
+    Touch / Halium 9 on 4.4.250-Xiaomi_SDM660-LA.UM.8.2.r1-06200+, and its live tree
+    differs. These tests pin the live values, and pin the arithmetic that follows from
+    them, because a wrong RAM top is the kind of mistake that only shows up on hardware.
+    """
+
+    def test_the_ram_is_two_banks_and_the_top_is_absent(self):
+        banks = JASMINE["ram_banks"]
+        self.assertEqual(len(banks), 2)
+        self.assertEqual(banks[0], (0x80000000, 0x80000000))
+        self.assertEqual(banks[1], (0x100000000, 0x7E4C0000))
+        # The banks are contiguous.
+        self.assertEqual(banks[0][0] + banks[0][1], banks[1][0])
+        # ...and they add up to the recorded total, which ends where the live tree says.
+        self.assertEqual(sum(size for _, size in banks), JASMINE["ram_size"])
+        self.assertEqual(banks[1][0] + banks[1][1], JASMINE["ram_end"])
+        self.assertEqual(JASMINE["ram_end"], 0x17E4C0000)
+
+    def test_the_top_27_25_mib_is_absent(self):
+        # A nominal 4 GiB window from 0x80000000 would end at 0x180000000. It does not.
+        nominal = 0x80000000 + 0x100000000
+        self.assertEqual(nominal, 0x180000000)
+        self.assertGreater(nominal, JASMINE["ram_end"])
+        self.assertEqual(nominal - JASMINE["ram_end"], 0x1B40000)
+        self.assertEqual((nominal - JASMINE["ram_end"]) / (1 << 20), 27.25)
+
+    def test_the_total_is_not_a_round_number_of_gib(self):
+        # "ram_size >> 30" would print 3 GiB here, hiding a whole gigabyte.  The helper
+        # has to say MiB when the total is not a whole number of GiB.
+        self.assertEqual(JASMINE["ram_size"], 0xFE4C0000)
+        self.assertEqual(ram_total(), "4068.75 MiB")
+        self.assertNotEqual(ram_total(), "%d GiB" % (JASMINE["ram_size"] >> 30))
+
+    def test_memtotal_is_less_than_the_total(self):
+        # 3819400 kB is what the kernel counts; the difference is firmware and carve-outs.
+        self.assertEqual(JASMINE["mem_total_kb"], 3819400)
+        self.assertLess(JASMINE["mem_total_kb"] * 1024, JASMINE["ram_size"])
+
+    def test_the_payload_is_in_the_first_bank(self):
+        bank = ram_bank_of(0xF0000000)
+        self.assertEqual(bank, (0x80000000, 0x80000000))
+        # The second bank is reachable and is 64-bit.
+        self.assertEqual(ram_bank_of(0x110000000), (0x100000000, 0x7E4C0000))
+        # Past the top of the RAM there is no bank at all.
+        self.assertIsNone(ram_bank_of(0x17E4C0000))
+        self.assertIsNone(ram_bank_of(0x80000000 - 1))
+
+    def test_the_panel_is_named_by_the_live_tree(self):
+        # The fixture tree offers 28 candidates and no way to choose.  The live tree
+        # names exactly one, and it is a video-mode panel.
+        self.assertEqual(JASMINE["panel"], "qcom,mdss_dsi_nt36672_jdi_fhd_video")
+        self.assertEqual(JASMINE["panel_mode"], "video")
+        self.assertIn("dsi", JASMINE["panel"])
+
+    def test_the_live_cmdline_confirms_what_the_repo_already_drives(self):
+        cmdline = JASMINE["cmdline"]
+        # The console address this repository drives, named by the driver that uses it.
+        self.assertEqual(cmdline["earlycon"], "msm_serial_dm,0xc170000")
+        self.assertEqual(cmdline["androidboot.console"], "ttyMSM0")
+        # Storage and USB, at the addresses the tree already gives.
+        self.assertEqual(cmdline["androidboot.bootdevice"], "c0c4000.sdhci")
+        self.assertEqual(cmdline["androidboot.usbcontroller"], "a800000.dwc3")
+        self.assertEqual(cmdline["androidboot.fpsensor"], "gdx")
+        # Variant and boot state.
+        self.assertEqual(cmdline["hwc"], "India")
+        self.assertEqual(cmdline["hwversion"], "2.11.0")
+        self.assertEqual(cmdline["hwlevel"], "MP")
+        self.assertEqual(cmdline["slot_suffix"], "_a")
+        self.assertEqual(cmdline["verifiedbootstate"], "orange")
+
+    def test_the_secure_regions_match_the_live_tree(self):
+        # Seven regions spanning 0x85600000-0x95000000 -- the block the VM leaves unmapped
+        # on purpose.
+        with open(DTB, "rb") as fh:
+            hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        regions = secure_regions(hw)
+        self.assertEqual(len(regions), 7)
+        self.assertEqual(min(a for _, a, _ in regions), 0x85600000)
+        self.assertEqual(max(a + s for _, a, s in regions), 0x95000000)
+
+    def test_the_secure_regions_are_not_individually_contiguous(self):
+        """There is a 29 MiB gap inside the block, and the VM must unmap the whole span.
+
+        ``removed_regions`` ends at 0x88F00000 and ``modem_fw_region`` starts at
+        0x8AC00000.  The span is 0xFA00000 while the regions total 0xDD00000.  A VM that
+        unmapped only the regions would leave the gap writable, and a kernel that wrote
+        there would corrupt firmware it was never told about.
+        """
+        with open(DTB, "rb") as fh:
+            hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        regions = secure_regions(hw)
+        span = max(a + s for _, a, s in regions) - min(a for _, a, _ in regions)
+        self.assertEqual(span, 0xFA00000)
+        self.assertEqual(sum(s for _, _, s in regions), 0xDD00000)
+        self.assertLess(sum(s for _, _, s in regions), span)
+
+        gaps = []
+        previous_end = None
+        for _name, address, size in regions:
+            if previous_end is not None and address > previous_end:
+                gaps.append((previous_end, address))
+            previous_end = address + size
+        self.assertEqual(gaps, [(0x88F00000, 0x8AC00000)])
+        self.assertEqual(gaps[0][1] - gaps[0][0], 0x1D00000)
+
+        # And the VM leaves the whole span unmapped, gap included.
+        machine = Machine(hw=hw)
+        secure = [r for r in machine.unmapped if r.kind == "secure"]
+        self.assertEqual(len(secure), 1)
+        self.assertEqual(secure[0].base, 0x85600000)
+        self.assertEqual(secure[0].end, 0x95000000)
+
+    def test_the_splash_region_matches_the_live_tree(self):
+        with open(DTB, "rb") as fh:
+            hw = build_map(fdt_mod.Fdt.parse(fh.read()))
+        splash = [r for r in hw.reserved if r[0] == "splash_region"]
+        self.assertEqual(len(splash), 1)
+        self.assertEqual(splash[0][1], 0x9D400000)
+        self.assertEqual(splash[0][2], 0x02400000)
+
+    def test_the_two_extra_reserved_nodes_are_recorded_with_their_difference(self):
+        live = JASMINE["live_reserved"]
+        fixture = JASMINE["fixture_reserved"]
+        self.assertEqual(live["pstore_reserve_mem_region"], (0xA0000000, 0x00400000))
+        self.assertEqual(live["dfps_data_mem"], (0x9F8FF000, 0x1000))
+        # The fixture says something different for dfps_data_mem, and the live node is
+        # named for a third address.  All three are recorded rather than reconciled.
+        self.assertNotEqual(live["dfps_data_mem"], fixture["dfps_data_mem"])
+        self.assertEqual(fixture["dfps_data_mem"], (0x9F800000, 0x1000))
+
+
+# --------------------------------------------------------------------------
+class ProvenBootImageTest(unittest.TestCase):
+    """The boot image that actually lit up the Mi A2's screen.
+
+    On 2026-12-23 the header of the phone's own ``/dev/disk/by-partlabel/boot_a`` was
+    read off the device and ``out/boot.img`` was rebuilt to match it.  That image, and
+    only that recipe, produced a bright green bar on the real LCD through
+    ``fastboot boot`` -- with nothing flashed to storage.
+
+    So these are not arbitrary choices; they are the ones that are known to work, and
+    this test fails if the recipe drifts.
+    """
+
+    # The real boot_a header, as read from the phone.
+    REAL_BOOT_A = {
+        "header_version": 0,
+        "base": 0x00000000,
+        "kernel_addr": 0x00008000,
+        "ramdisk_addr": 0x01000000,
+        "second_addr": 0x00F00000,
+        "tags_addr": 0x00000100,
+        "page_size": 4096,
+        "os_version": 0x1200012C,
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.out = os.path.join(cls.tmp, "boot.img")
+        cls.dtb = DTB
+        cls.ramdisk = os.path.join(REPO, "tests", "fixtures", "noop-ramdisk.bin")
+        cls.shim = shim_mod.build(SHIM_SRC)
+        cls.kernel = os.path.join(cls.tmp, "bootshim.bin")
+        with open(cls.kernel, "wb") as fh:
+            fh.write(cls.shim)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cls.rc = cli_mod.main([
+                "bootimg", "-o", cls.out,
+                "--kernel", cls.kernel, "--dtb", cls.dtb,
+                "--header-version", "0",
+                "--base", "0", "--page-size", "4096",
+                "--os-version", "0x1200012C",
+                "--gzip-kernel", "--append-dtb",
+                "--ramdisk", cls.ramdisk,
+                "--cmdline", "debug=0x8 serial=3",
+            ])
+        with open(cls.out, "rb") as fh:
+            cls.blob = fh.read()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_it_builds(self):
+        self.assertEqual(self.rc, 0)
+
+    def test_the_header_matches_the_real_boot_a(self):
+        import struct
+        got = dict(zip(
+            ("kernel_size", "kernel_addr", "ramdisk_size", "ramdisk_addr",
+             "second_size", "second_addr", "tags_addr", "page_size",
+             "header_version", "os_version"),
+            struct.unpack_from("<10I", self.blob, 8)))
+        for field, expected in (("header_version", 0), ("page_size", 4096),
+                                ("kernel_addr", 0x00008000),
+                                ("ramdisk_addr", 0x01000000),
+                                ("second_addr", 0x00F00000),
+                                ("tags_addr", 0x00000100),
+                                ("os_version", 0x1200012C)):
+            self.assertEqual(got[field], expected, field)
+
+    def test_the_kernel_is_gzip_of_the_shim_plus_the_tree(self):
+        """Image.gz-dtb: the gzip stream first, then the device tree appended.
+
+        header_version 0 has no dtb_size/dtb_addr, so the tree has to travel inside the
+        kernel image -- which is why the size is the gzip stream plus the DTB.
+        """
+        import gzip
+        import struct
+        kernel_size = struct.unpack_from("<I", self.blob, 8)[0]
+        page = struct.unpack_from("<I", self.blob, 36)[0]
+        kernel = self.blob[page:page + kernel_size]
+        self.assertEqual(kernel[:2], b"\x1f\x8b", "the kernel must be a gzip stream")
+        # The gzip stream ends where the DTB's big-endian magic begins.
+        marker = kernel.find(b"\xd0\x0d\xfe\xed")
+        self.assertGreater(marker, 0, "no device tree appended to the gzip stream")
+        self.assertEqual(gzip.decompress(kernel[:marker]), self.shim)
+        with open(self.dtb, "rb") as fh:
+            self.assertEqual(kernel[marker:], fh.read())
+
+    def test_the_ramdisk_is_the_non_empty_placeholder(self):
+        import struct
+        ramdisk_size = struct.unpack_from("<I", self.blob, 16)[0]
+        page = struct.unpack_from("<I", self.blob, 36)[0]
+        kernel_size = struct.unpack_from("<I", self.blob, 8)[0]
+        at = page + kernel_size + (-kernel_size % page)
+        self.assertEqual(self.blob[at:at + ramdisk_size], b"noop\n")
+        self.assertGreater(ramdisk_size, 0,
+                           "ABL refuses an image with an empty ramdisk")
+
+    def test_the_image_is_reproducible(self):
+        """gzip carries a timestamp; mtime=0 is what makes two builds byte-identical."""
+        import hashlib
+        other = os.path.join(self.tmp, "boot2.img")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_mod.main([
+                "bootimg", "-o", other,
+                "--kernel", self.kernel, "--dtb", self.dtb,
+                "--header-version", "0",
+                "--base", "0", "--page-size", "4096",
+                "--os-version", "0x1200012C",
+                "--gzip-kernel", "--append-dtb",
+                "--ramdisk", self.ramdisk,
+                "--cmdline", "debug=0x8 serial=3",
+            ])
+        self.assertEqual(rc, 0)
+        with open(other, "rb") as fh:
+            self.assertEqual(hashlib.sha256(fh.read()).hexdigest(),
+                             hashlib.sha256(self.blob).hexdigest())
 
 
 # --------------------------------------------------------------------------
@@ -878,25 +1136,30 @@ class PreflightTest(unittest.TestCase):
             cls.hw = build_map(fdt_mod.Fdt.parse(fh.read()))
 
     def test_the_ram_window_is_asked_of_the_tree_first(self):
-        # /memory is the zero-filled placeholder the bootloader fills, so the tree does
-        # not state the RAM and the answer has to say where it came from.
+        # The fixture tree's /memory is the zero-filled placeholder the bootloader fills,
+        # so the answer has to say where it came from.  The real numbers were read off
+        # the phone's live tree, and they are NOT a round 4 GiB.
         base, size, source = preflight_mod.ram_window(self.hw)
         self.assertEqual(base, 0x80000000)
-        self.assertEqual(size, 0x100000000)
-        self.assertNotIn("tree", source.split(";")[0].lower(),
-                         "the tree does not state the RAM; the source must say so")
-        self.assertIn("PlatformMemoryMapLib", source)
+        self.assertEqual(size, 0xFE4C0000)
+        self.assertEqual(base + size, 0x17E4C0000)
+        # The fixture tree does not state the RAM, so the source must not claim it did.
+        # It must name the live tree instead.
+        self.assertIn("live tree", source)
+        self.assertIn("zero-filled placeholder", source)
 
     def test_the_payload_address_is_inside_the_ram_and_says_where(self):
-        # 0xF0000000 is inside this phone's RAM, 2.25 GiB below its top, in the lower
-        # bank -- and it is NOT "the last 16 MiB", which an earlier version claimed.
+        # 0xF0000000 is inside this phone's RAM, 2.22 GiB below its top, in the first of
+        # the two banks -- and it is NOT "the last 16 MiB", which an earlier version
+        # claimed.  The top of the RAM is 0x17E4C0000, not 0x180000000.
         report = Report()
         preflight_mod.check_payload_placement(self.hw, 4096, report=report)
         note = [f for f in report.findings if f.area == "payload placement"][0]
         self.assertEqual(note.severity, preflight_mod.NOTE)
-        self.assertIn("2.25 GiB below", note.message)
-        self.assertIn("lower half", note.detail)
-        self.assertIn("0x17f000000-0x180000000", note.detail)
+        self.assertIn("2.22 GiB below", note.message)
+        self.assertIn("bank 1 of 2", note.detail)
+        self.assertIn("0x80000000-0x100000000", note.detail)
+        self.assertIn("0x17d4c0000-0x17e4c0000", note.detail)
         self.assertNotIn("last 16 MiB of the RAM", note.message)
         self.assertNotIn("last 16 MiB of the RAM", note.detail)
 
@@ -904,7 +1167,7 @@ class PreflightTest(unittest.TestCase):
         # A base inside the RAM whose end runs past the top of it is a real fault, and
         # the corrected wording must not have hidden it.
         report = preflight_mod.check_payload_placement(self.hw, 0x200000,
-                                                       payload_base=0x17FFF0000)
+                                                       payload_base=0x17E400000)
         self.assertFalse(report.ok)
         self.assertTrue(any(f.severity == preflight_mod.ERROR
                             and "past the top" in f.message for f in report.findings))

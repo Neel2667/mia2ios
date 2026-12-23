@@ -9,6 +9,7 @@ safe to hand to ``fastboot``.
 from __future__ import annotations
 
 import argparse
+import gzip
 import os
 import sys
 from typing import List, Optional
@@ -22,7 +23,8 @@ from . import macho as macho_mod
 from . import payload as payload_mod
 from . import preflight as preflight_mod
 from . import shim as shim_mod
-from .hwmap import (JASMINE, REFERENCE, boot_args, build_map, deltas, secure_regions)
+from .hwmap import (JASMINE, REFERENCE, boot_args, build_map, deltas,
+                     ram_bank_of, ram_total, secure_regions)
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_DTB = os.path.join(REPO, "tests", "fixtures", "jasmine_sprout-vendor.dtb")
@@ -49,13 +51,16 @@ def _write(path: str, data: bytes) -> None:
 def cmd_device(args) -> int:
     print("device      %s (%s)" % (JASMINE["title"], JASMINE["name"]))
     print("soc         %s" % JASMINE["soc"])
-    print("ram         %#x, %d GiB" % (JASMINE["ram_base"], JASMINE["ram_size"] >> 30))
+    print("ram         %#x, %s, two banks, ending %#x"
+          % (JASMINE["ram_base"], ram_total(), JASMINE["ram_end"]))
     print("storage     %s" % JASMINE["storage"])
     print("gpu         %s" % JASMINE["gpu"])
     print("touch       %s" % JASMINE["touch"])
     print("wifi        %s" % JASMINE["wifi"])
     print("pmic        %s" % JASMINE["pmic"])
     print("ipc         %s" % JASMINE["ipc"])
+    print("panel       %s (%s, %s)" % (JASMINE["panel"], JASMINE["panel_mode"],
+                                        JASMINE["panel_interface"]))
     print("cores       %d, boot cpu %d, core shift %d, small cores %#x"
           % (JASMINE["cores"], JASMINE["boot_cpu"], JASMINE["core_shift"],
              JASMINE["small_cores"]))
@@ -63,6 +68,10 @@ def cmd_device(args) -> int:
           % JASMINE["timer_intid"])
     print()
     print("ram base    %s" % JASMINE["ram_base_source"])
+    print()
+    print("what the phone actually boots with (its live /proc/cmdline):")
+    for key, value in JASMINE["cmdline"].items():
+        print("  %-26s %s" % (key, value))
     print()
     print("the reference phone the common kernel's drivers were written for:")
     print("            %s (%s), %d GiB of RAM" % (REFERENCE["name"], REFERENCE["soc"],
@@ -157,6 +166,8 @@ def cmd_bootimg(args) -> int:
                                   name=args.name or "")
     if args.page_size:
         image.page_size = args.page_size
+    if args.os_version is not None:
+        image.os_version = args.os_version
     if args.base is not None:
         # Everything is relative to base, as AOSP's mkbootimg has it: kernel_addr,
         # ramdisk_addr, second_addr, tags_addr, dtb_addr and recovery_dtbo_addr are all
@@ -168,11 +179,24 @@ def cmd_bootimg(args) -> int:
                              ("dtb_addr", bootimg_mod.DTB_OFFSET),
                              ("recovery_dtbo_addr", bootimg_mod.RECOVERY_DTBO_OFFSET)):
             setattr(image, attr, args.base + offset)
-    image.kernel = _read(args.kernel) if args.kernel else b""
+    kernel = _read(args.kernel) if args.kernel else b""
+    if args.gzip_kernel:
+        # mtime=0 so the image is reproducible: gzip's default timestamp would change
+        # every byte after the header on every build.
+        kernel = gzip.compress(kernel, mtime=0)
+    if args.append_dtb:
+        # header_version 0 has no dtb_size/dtb_addr fields, so the tree travels inside
+        # the kernel image -- the classic Image.gz-dtb layout.
+        if not args.dtb:
+            raise ValueError("--append-dtb needs --dtb")
+        kernel = kernel + _read(args.dtb)
+        image.dtb = b""
+    else:
+        image.dtb = _read(args.dtb) if args.dtb else b""
+    image.kernel = kernel
     # A bootloader may refuse an image with no ramdisk at all, and nothing in this chain
     # reads it, so an absent one becomes the same placeholder the reference packer uses.
     image.ramdisk = _read(args.ramdisk) if args.ramdisk else b"dummy"
-    image.dtb = _read(args.dtb) if args.dtb else b""
     image.second = _read(args.second) if args.second else b""
     image.recovery_dtbo = _read(args.recovery_dtbo) if args.recovery_dtbo else b""
     data = image.to_bytes()
@@ -333,8 +357,10 @@ def cmd_report(args) -> int:
     print("  soc       %s, qcom,msm-id %s" % (JASMINE["soc"],
                                               "%#x" % hw.msm_id if hw.msm_id else "absent"))
     print("  cpu       %d cores: %s" % (len(hw.cpus), ", ".join("%#x" % c for c in hw.cpus)))
-    print("  ram       %#x, %d GiB (from the firmware, not the tree)"
-          % (JASMINE["ram_base"], JASMINE["ram_size"] >> 30))
+    print("  ram       %#x, %s, two banks, ending %#x"
+          % (JASMINE["ram_base"], ram_total(), JASMINE["ram_end"]))
+    print("            %s" % JASMINE["ram_base_source"])
+    print("            the kernel reports MemTotal: %d kB" % JASMINE["mem_total_kb"])
     print("  storage   %s" % JASMINE["storage"])
     print()
     print("the boot-arguments this phone needs")
@@ -456,6 +482,14 @@ def build_parser() -> argparse.ArgumentParser:
                         "RAM starts at 0x80000000)")
     p.add_argument("--page-size", type=lambda s: int(s, 0), default=None,
                    help="flash page size (AOSP's default is 2048; Qualcomm uses 4096)")
+    p.add_argument("--os-version", type=lambda s: int(s, 0), default=None,
+                   help="the os_version field (0x1200012C on the image ABL actually booted)")
+    p.add_argument("--gzip-kernel", action="store_true",
+                   help="gzip the kernel, deterministically (mtime=0)")
+    p.add_argument("--append-dtb", action="store_true",
+                   help="append the DTB to the kernel image instead of describing it in "
+                        "the header; required for header_version 0, which has no "
+                        "dtb_size/dtb_addr")
     p.set_defaults(func=cmd_bootimg)
 
     p = sub.add_parser("inspect", help="say what a blob is and what is in it")

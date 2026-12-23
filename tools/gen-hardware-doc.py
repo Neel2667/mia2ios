@@ -16,10 +16,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from mia.fdt import Fdt                                        # noqa: E402
 from mia.hwmap import (JASMINE, REFERENCE, boot_args, build_map,  # noqa: E402
-                       deltas, secure_regions)
+                       deltas, ram_total, secure_regions)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DTB = os.path.join(REPO, "tests", "fixtures", "jasmine_sprout-vendor.dtb")
+
+
+def _mib(value: int) -> str:
+    """``value`` as MiB, to two decimals."""
+    return "%.2f MiB" % (value / (1 << 20))
 
 
 def main() -> int:
@@ -51,14 +56,16 @@ admitted unknown.
     w("| SoC | %s, `qcom,msm-id` = %s |\n"
       % (JASMINE["soc"], ("%#x (%d)" % (hw.msm_id, hw.msm_id)) if hw.msm_id else "absent"))
     w("| CPU | %d cores: %s |\n" % (len(hw.cpus), ", ".join("`%#x`" % c for c in hw.cpus)))
-    w("| RAM | %#x, %d GiB -- **not in the tree**; the bootloader fills `/memory` |\n"
-      % (JASMINE["ram_base"], JASMINE["ram_size"] >> 30))
+    w("| RAM | %#x, %s in %d banks, ending `%#x` |\n"
+      % (JASMINE["ram_base"], ram_total(), len(JASMINE["ram_banks"]), JASMINE["ram_end"]))
     w("| Storage | %s |\n" % JASMINE["storage"])
     w("| GPU | %s |\n" % JASMINE["gpu"])
     w("| Touch | %s |\n" % JASMINE["touch"])
     w("| Wi-Fi / BT | %s |\n" % JASMINE["wifi"])
     w("| PMIC | %s |\n" % JASMINE["pmic"])
-    w("| Modem IPC | %s |\n\n" % JASMINE["ipc"])
+    w("| Modem IPC | %s |\n" % JASMINE["ipc"])
+    w("| Display panel | `%s` (%s, %s) |\n\n"
+      % (JASMINE["panel"], JASMINE["panel_mode"], JASMINE["panel_interface"]))
 
     w("## 2. The blocks, and where the tree says they are\n\n")
     w("| Block | Address | Size | IRQ | Where in the tree |\n|---|---|---|---|---|\n")
@@ -98,7 +105,47 @@ admitted unknown.
         w("- `%s`: %s\n" % (name, why))
     w("\n")
 
-    w("## 6. What differs from the reference phone\n\n")
+    w("## 6. What the phone itself says (the live tree)\n\n")
+    w("Sections 1-5 are read out of the fixture tree, `%s`. The phone as it runs today is\n"
+      "a different kernel, so its own tree was read off the device on 2026-12-23\n"
+      "(`/sys/firmware/devicetree/base/`, commit `48b4f3e`,\n"
+      "`4.4.250-Xiaomi_SDM660-LA.UM.8.2.r1-06200+`, Ubuntu Touch / Halium 9). Where the\n"
+      "two differ, both are recorded.\n\n"
+      % os.path.basename(DTB))
+    w("### /memory/reg\n\n| Bank | Base | Size | Ends |\n|---|---|---|---|\n")
+    for index, (base, size) in enumerate(JASMINE["ram_banks"]):
+        w("| %d | `%#x` | `%#x` | `%#x` |\n" % (index, base, size, base + size))
+    w("\nThe banks are contiguous, but the top `%#x` (27.25 MiB) of the nominal 4 GiB\n"
+      "window is absent: the total is `%#x`, not `%#x`. `MemTotal: %d kB` is %s less than\n"
+      "the total, which is the firmware and carve-out memory the kernel does not count.\n\n"
+      % (0x180000000 - JASMINE["ram_end"], JASMINE["ram_size"], 0x100000000,
+         JASMINE["mem_total_kb"], _mib(JASMINE["ram_size"] - JASMINE["mem_total_kb"] * 1024)))
+
+    w("### /reserved-memory/\n\n")
+    w("The seven secure regions and the splash region in the fixture tree match the live\n"
+      "tree exactly, which is what `mia vm` relies on. Of the two further reserved nodes,\n"
+      "one matches and one does not:\n\n")
+    w("| Node | Fixture tree | Live tree |\n|---|---|---|\n")
+    for name in sorted(JASMINE["live_reserved"]):
+        live = JASMINE["live_reserved"][name]
+        fixture = JASMINE["fixture_reserved"].get(name)
+        w("| `%s` | %s | `%#x`, `%#x` |\n"
+          % (name, ("`%#x`, `%#x`" % fixture) if fixture else "absent", live[0], live[1]))
+    w("\n`dfps_data_mem` is worth spelling out: the live node is *named*\n"
+      "`@0x9f7ff000` but its `reg` is `0x9f8ff000`, and the fixture says `0x9f800000`.\n"
+      "Three numbers for one node. Nothing in this repository writes to it, so nothing\n"
+      "here depends on which is right -- but a driver that did would have to ask the\n"
+      "phone.\n\n")
+
+    w("### /proc/cmdline\n\n```\n")
+    for key, value in JASMINE["cmdline"].items():
+        w("%s=%s\n" % (key, value))
+    w("```\n\n")
+    w("`earlycon=msm_serial_dm,0xc170000` confirms the console address this repository\n"
+      "already drives, and names the driver: `msm_serial_dm`, the UARTDM PIO path in\n"
+      "mainline `drivers/tty/serial/msm_serial.c` that `vm/shim.S` follows.\n\n")
+
+    w("## 7. What differs from the reference phone\n\n")
     w("The common kernel's drivers were written for `%s` (%s). These are the differences, "
       "and what each one costs.\n\n" % (REFERENCE["name"], REFERENCE["soc"]))
     w("| Area | Reference | This phone | Verdict |\n|---|---|---|---|\n")
@@ -108,7 +155,7 @@ admitted unknown.
     w("\n`value` = a boot-argument or a platform-table entry can carry it. `block` = a "
       "different kind of hardware block. `driver` = different hardware, so new code.\n\n")
 
-    w("## 7. What the tree cannot tell you\n\n")
+    w("## 8. What the tree cannot tell you\n\n")
     for warning in hw.warnings:
         w("- %s\n" % warning)
 

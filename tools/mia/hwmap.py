@@ -144,15 +144,73 @@ REFERENCE = {
 
 # What this phone is.  Only the things a tree cannot say -- the RAM base, the SKU -- are
 # written here, and each says where its value comes from.
+#
+# Two sources are recorded side by side, because they are not the same phone:
+#
+#   * the FIXTURE tree, ``tests/fixtures/jasmine_sprout-vendor.dtb``, from
+#     MiCode/Xiaomi_Kernel_OpenSource branch ``jasmine-q-oss`` (kernel 4.4.192).  This is
+#     what the tooling in this repository actually reads.
+#   * the LIVE tree, ``/sys/firmware/devicetree/base/`` on the phone as it runs today --
+#     Ubuntu Touch / Halium 9 on 4.4.250-Xiaomi_SDM660-LA.UM.8.2.r1-06200+, read on
+#     2026-12-23 (commit 48b4f3e).  Where the two differ, both are kept, because
+#     silently overwriting one with the other would hide a real difference between the
+#     vendor tree and the running one.
 JASMINE = {
     "name": "jasmine_sprout",
     "title": "Xiaomi Mi A2",
     "soc": "SDM660 (Snapdragon 660)",
+
+    # The real /memory/reg, read from the live tree.  Two banks, and they are
+    # contiguous: bank 0 ends exactly where bank 1 starts.
+    #   0x0000000080000000 + 0x0000000080000000  ->  0x80000000-0x100000000
+    #   0x0000000100000000 + 0x000000007e4c0000  ->  0x100000000-0x17e4c0000
+    # The top 0x1B40000 (27.25 MiB) of the nominal 4 GiB window is absent, which is why
+    # the total is 0xFE4C0000 and not 0x100000000.  The kernel reports
+    # MemTotal: 3819400 kB, i.e. 338.87 MiB less than the total, which is the reserved
+    # firmware and carve-out memory the kernel does not count.
     "ram_base": 0x80000000,
-    "ram_size": 0x100000000,          # 4 GiB
-    "ram_base_source": ("the /memory node is the zero-filled placeholder the bootloader "
-                        "fills; the base comes from the firmware's PlatformMemoryMapLib "
-                        "(edk2-msm-platina), not from the tree"),
+    "ram_size": 0xFE4C0000,           # 4,266,393,600 bytes = 4068.75 MiB
+    "ram_banks": ((0x80000000, 0x80000000), (0x100000000, 0x7E4C0000)),
+    "ram_end": 0x17E4C0000,
+    "ram_base_source": ("the live tree's /memory/reg, read off the phone on 2026-12-23 "
+                        "(commit 48b4f3e, 4.4.250-Xiaomi_SDM660-LA.UM.8.2.r1-06200+); "
+                        "the fixture tree's /memory is the zero-filled placeholder the "
+                        "bootloader fills"),
+    "mem_total_kb": 3819400,
+
+    # The panel, which the fixture tree does NOT name -- it offers 28 candidates and no
+    # way to choose between them.  The live tree names exactly one.
+    "panel": "qcom,mdss_dsi_nt36672_jdi_fhd_video",
+    "panel_mode": "video",
+    "panel_interface": "single DSI, config0",
+
+    # What the phone actually boots with, from its live /proc/cmdline.
+    "cmdline": {
+        "earlycon": "msm_serial_dm,0xc170000",
+        "androidboot.console": "ttyMSM0",
+        "androidboot.bootdevice": "c0c4000.sdhci",
+        "androidboot.usbcontroller": "a800000.dwc3",
+        "androidboot.fpsensor": "gdx",
+        "hwc": "India",
+        "hwversion": "2.11.0",
+        "hwlevel": "MP",
+        "slot_suffix": "_a",
+        "verifiedbootstate": "orange",
+    },
+
+    # Reserved-memory nodes the live tree has that the fixture's values differ from.
+    # dfps_data_mem is worth spelling out: the fixture says 0x9f800000, the live node
+    # is *named* @0x9f7ff000 but its reg is 0x9f8ff000 -- three different numbers for
+    # one node, which is exactly the kind of thing a bring-up must not paper over.
+    "live_reserved": {
+        "dfps_data_mem": (0x9F8FF000, 0x1000),
+        "pstore_reserve_mem_region": (0xA0000000, 0x00400000),
+    },
+    "fixture_reserved": {
+        "dfps_data_mem": (0x9F800000, 0x1000),
+        "pstore_reserve_mem_region": (0xA0000000, 0x00400000),
+    },
+
     "storage": "eMMC (SDHC1)",
     "gpu": "Adreno 512 (A5xx), chip id 0x05010200",
     "touch": "Synaptics TCM on I2C1 (0x20), or Novatek NVT on I2C1 (0x62)",
@@ -165,6 +223,32 @@ JASMINE = {
     "core_shift": 8,
     "small_cores": 0x0F,
 }
+
+
+def ram_total() -> str:
+    """The RAM total as a human string, in MiB because it is not a whole number of GiB.
+
+    ``ram_size >> 30`` gives 3 for 0xFE4C0000 and prints "3 GiB" -- a whole gigabyte
+    too few, and it would hide the 27.25 MiB that is missing from the top.  A phone
+    described as "4 GB" is really 4068.75 MiB, and that difference matters to a loader
+    that is deciding where to put a kernel.
+    """
+    mib = JASMINE["ram_size"] / (1 << 20)
+    if abs(mib - round(mib)) < 1e-9:
+        return "%d MiB" % round(mib)
+    return "%.2f MiB" % mib
+
+
+def ram_bank_of(address: int) -> Optional[Tuple[int, int]]:
+    """Which of the phone's two RAM banks ``address`` is in, or None if it is in neither.
+
+    The banks are contiguous, but they are still two banks: an address in the second one
+    needs a 64-bit DMA mask and a driver that can describe it.
+    """
+    for base, size in JASMINE["ram_banks"]:
+        if base <= address < base + size:
+            return base, size
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -387,10 +471,12 @@ def build_map(fdt: Fdt, device: str = "jasmine_sprout") -> HardwareMap:
                                  if n.name.startswith("qcom,mdss_dsi_")),
         }
         hw.warnings.append(
-            "the tree states the preferred panel interface (%r) but not which panel this "
-            "phone has: %d candidate panel nodes. Read the panel off the phone's live "
-            "device tree before writing down the framebuffer's geometry."
-            % (hw.panel["interface"], len(hw.panel["candidates"])))
+            "the fixture tree states the preferred panel interface (%r) but not which "
+            "panel this phone has: %d candidate panel nodes. The phone's live tree names "
+            "exactly one -- %s (%s mode, %s) -- which is the answer to use, and it is "
+            "recorded in JASMINE['panel'] rather than guessed from the candidates."
+            % (hw.panel["interface"], len(hw.panel["candidates"]),
+               JASMINE["panel"], JASMINE["panel_mode"], JASMINE["panel_interface"]))
 
     # Reserved memory: the secure firmware's own, and the modem's.
     rsv = fdt.find("/reserved-memory")
@@ -411,9 +497,15 @@ def build_map(fdt: Fdt, device: str = "jasmine_sprout") -> HardwareMap:
             hw.memory = tuples[0]
         else:
             hw.warnings.append(
-                "/memory is the zero-filled placeholder the bootloader fills. The RAM base "
-                "is not in the tree -- it comes from the firmware's PlatformMemoryMapLib "
-                "(0x80000000 for this chip).")
+                "/memory in the FIXTURE tree is the zero-filled placeholder the bootloader "
+                "fills, so the fixture does not state the RAM. The phone's LIVE tree does: "
+                "/memory/reg there has two banks, %#x of %#x and %#x of %#x, totalling "
+                "%#x and ending at %#x -- the top 27.25 MiB of the nominal 4 GiB window is "
+                "absent. Those live values are in JASMINE, and they are what "
+                "ram_window() returns."
+                % (JASMINE["ram_banks"][0][0], JASMINE["ram_banks"][0][1],
+                   JASMINE["ram_banks"][1][0], JASMINE["ram_banks"][1][1],
+                   JASMINE["ram_size"], JASMINE["ram_end"]))
 
     # The timer's PPIs: the kernel's compiled-in INTID has to be one the tree offers.
     hw.timer_ppi = timer_ppi(hw, fdt)
@@ -603,8 +695,15 @@ def deltas(hw: HardwareMap) -> List[Delta]:
 def secure_regions(hw: HardwareMap) -> List[Tuple[str, int, int]]:
     """The reserved regions the secure firmware owns: the kernel must not touch them.
 
-    On this chip they are contiguous from the WLAN's MSA guard to the cDSP's firmware,
-    which is why the port notes give it as one block, 0x85600000-0x95000000.
+    On this chip they run from the WLAN's MSA guard at 0x85600000 to the cDSP's firmware
+    ending at 0x95000000, which is why the port notes give it as one block.
+
+    They are NOT individually contiguous: there is a 0x1D00000 (29 MiB) gap between
+    ``removed_regions``, which ends at 0x88F00000, and ``modem_fw_region``, which starts
+    at 0x8AC00000.  The span is 0xFA00000 while the regions themselves total 0xDD00000.
+    Anything that unmaps this block -- ``mia vm`` does -- has to unmap the whole span,
+    including the gap, because the gap is firmware's too and a kernel that writes there
+    corrupts something.  Over-unmapping is the safe direction; under-unmapping is not.
     """
     out = []
     for name, address, size in hw.reserved:
