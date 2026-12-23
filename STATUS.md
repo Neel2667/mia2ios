@@ -22,10 +22,26 @@ Every line below is checked by `make check`, which exits non-zero if any of it i
 | The secure firmware's block is never mapped | `memory.conf` is generated from the tree and compared with the VM's own unmapped region |
 | The shim is an arm64 Linux Image | `ARMd` at 0x38, `text_offset` 0x40, `image_size` the real size; the VM enters at `text_offset`, as a bootloader does |
 | The shim runs | `make vm` — it reads the tree, walks the payload, reads the distributor and the timer, and reaches its handoff |
+| The shim lights up the display | `tests/test_all.py` asserts the shim wrote `0x9d400000`-`0x9d5fffff` with `0xFF00FF00`, that nothing was written outside the reserved region, and that the pixels still land when the UART is dead |
 
 `make check` today: **0 errors, 8 warnings.** The 8 warnings are the driver gaps below.
 They are warnings and not errors because they do not make the image wrong — they make it
 incomplete.
+
+## What has actually run on the phone
+
+The Mi A2 in hand is `product=jasmine`, unlocked, `current-slot=a`,
+`boot_a=0x4000000`, `max-download-size=512 MiB`.
+
+| What | Result |
+| --- | --- |
+| `fastboot boot out/boot.img` | **Succeeded on real hardware.** `Sending 'boot.img' (524 KB) OKAY [0.016s]`, `Booting OKAY [10.342s]`. |
+| What the screen showed | **Stuck on the Android One logo.** Expected at the time: the shim wrote no framebuffer, so there was nothing for it to show. |
+
+That run proves the image is accepted and entered by the bootloader. It does **not** prove
+the shim's own code executed — with no framebuffer writes and no UART cable, a shim that
+died on its first instruction looks identical to one that ran to completion. The framebuffer
+work in this milestone exists to close exactly that gap.
 
 ## What is blocking, and who has to unblock it
 
@@ -72,6 +88,14 @@ the VM in these ways, which the code comments and `docs/VM.md` state:
   only re-asserts what its own driver needs: `UARTDM_DMEN = 0` (PIO mode -- bit 0 is
   `UARTDM_DMEN_TX_DM_ENABLE`, so writing 1 would turn on TX *DMA*), then
   `CMD_RESET_RX`, `CMD_RESET_TX` and `TX_ENABLE`, in mainline's order.
+* The display. `paint_splash()` writes `0x9d400000`-`0x9d5fffff` — the first 2 MiB of
+  `/reserved-memory/splash_region@9d400000` (`reg = <0x9d400000 0x02400000>`, label
+  `cont_splash_mem`) — with `0xFF00FF00`. It does **not** program the MDP or the DSI, does
+  not set a panel timing, and does not know the panel's pixel format, because the tree
+  does not name which of the 28 candidate panels this phone has. A solid 32-bit colour is
+  used precisely because it reads the same in XRGB8888 and in RGB888. It works because the
+  bootloader's own splash already occupies that region, so the scanout is already pointed
+  at it — it is a proof of life, not a display driver.
 * The VM models only the GIC's read-only identification registers. A real GICv3 needs its
   distributor and redistributors configured before an interrupt can be taken.
 * The VM's `cntfrq_el0` is Unicorn's 62.5 MHz, not the phone's 19.2 MHz.
@@ -80,7 +104,13 @@ the VM in these ways, which the code comments and `docs/VM.md` state:
 
 * That this phone can boot iOS. It cannot, for the reasons above.
 * That any driver in the table above exists. None does.
-* That the shim has run on the phone. It has run in the VM only.
+* That the shim's own code has executed on the phone. The image was **accepted and
+  entered** by the bootloader (`fastboot boot`, `Booting OKAY [10.342s]`), but the screen
+  stayed on the Android One logo and nothing in that run distinguishes "the shim ran and
+  printed nothing" from "the shim died on its first instruction". The framebuffer work in
+  this milestone is what will settle that, and it has **not** been flashed yet.
+* That the framebuffer pixels have appeared on the phone's screen. `paint_splash()` is
+  verified in the VM only.
 * That the board package has been built by upstream's `tools/boards.py`. It is written to
   that format and checked against the tree, but it has not been through their generator,
   because their kernel cannot be compiled here.
