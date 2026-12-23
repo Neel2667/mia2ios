@@ -122,10 +122,13 @@ already correct. The check now reports the geometry and verifies the split; see
 
 ## M3 — the board package (done, generated)
 
-`./mia boardpkg -o arch/arm64/boot/dts/jasmine_sprout/` writes the `board.dts`,
+`./mia boardpkg -o arch/arm64/boot/dts/jasmine-sprout/` writes the `board.dts`,
 `soc.dtsi` and `README.md` the common kernel builds from, in the format
 `tools/boards.py new` writes. Every value is read out of the phone's own tree; sections
 the tree does not state are left commented out rather than guessed.
+
+The directory is `jasmine-sprout`, not the device codename `jasmine_sprout`, because
+upstream's own tooling requires it — see the check below.
 
 The two values that are wrong for this phone are right in the generated file:
 
@@ -141,6 +144,35 @@ platform {
 
 **Check:** `./mia preflight --boardpkg <the generated soc.dtsi>` verifies the package
 against the tree and fails if it carries a reference-phone value. It passes.
+
+**Check, upstream's own:** the generated package was run through the *real*
+`tools/boards.py check` from `oosexgang/hakios-xnu-kernel` at `af2c289`, and it passes:
+
+```
+$ python3 tools/boards.py --devices <dir> check
+1 boards, 1 SoCs: ok
+$ python3 tools/boards.py --devices <dir> list
+jasmine-sprout sdm660     Xiaomi Mi A2
+```
+
+Two things upstream rejects, both now fixed, and both worth recording because neither
+was visible from this repository alone:
+
+* **The board name.** Upstream matches it against `^[a-z0-9][a-z0-9-]*$` — lower-case
+  letters, digits and dashes — and also requires `name` to equal the *directory* name.
+  The device codename `jasmine_sprout` has an underscore, so the board is
+  `jasmine-sprout` and the directory is too. Upstream's own boards are `qemu-virt` and
+  `redmi-note-10-je`, both dashes.
+* **A partial `ipc { }`.** Upstream's schema is
+  `'ipc': {'aoss': (int, True), 'ipcc': (int, True), 'smem': (int, True),
+  'smem_size': (int, True), 'smem_lock': (int, True)}` where the second element means
+  *required*, and `check_file()` validates every section that is **present**. SDM660 has
+  none of aoss, ipcc or smem-lock — its IPC to the modem is the glink SMEM transport — so
+  emitting `smem` alone was reported as three missing keys. An **absent** section is never
+  checked, so the fix is to omit `ipc { }` entirely. Setting the three to zero would have
+  been worse: the kernel would read a plausible address that is not the chip's. The `smem`
+  address is a real value a driver will need, so it is recorded in the package's README
+  through the existing `NO_UPSTREAM_KEY` mechanism instead.
 
 **Not done:** the loader itself. It is an EFI application in the common repository, and
 this phone has no UEFI for its board, so the shim has to do the loader's UEFI half: find

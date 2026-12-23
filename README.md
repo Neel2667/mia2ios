@@ -95,7 +95,7 @@ Or `make all`, which runs all of it in order.
 piece that was missing for this phone, and it is now written:
 
 ```
-$ ./mia boardpkg -o arch/arm64/boot/dts/jasmine_sprout
+$ ./mia boardpkg -o arch/arm64/boot/dts/jasmine-sprout
 ```
 
 Every address in it was read out of the phone's own tree, and `mia preflight --boardpkg`

@@ -53,20 +53,20 @@ $(OUT)/boot.img: $(OUT)/bootshim.bin
 		--cmdline "debug=0x8 serial=3"
 
 # Generate the board package the common kernel builds from.  Drop the result into
-# arch/arm64/boot/dts/jasmine_sprout/ of oosexgang/hakios-xnu-kernel.
-boardpkg: $(OUT)/jasmine_sprout/soc.dtsi
+# arch/arm64/boot/dts/jasmine-sprout/ of oosexgang/hakios-xnu-kernel.
+boardpkg: $(OUT)/jasmine-sprout/soc.dtsi
 
-$(OUT)/jasmine_sprout/soc.dtsi: $(DTB)
-	$(MIA) boardpkg $(DTB) --out $(OUT)/jasmine_sprout
+$(OUT)/jasmine-sprout/soc.dtsi: $(DTB)
+	$(MIA) boardpkg $(DTB) --out $(OUT)/jasmine-sprout
 
 vm:
 	$(MIA) vm --dtb $(DTB) --payload $(OUT)/payload.bin
 
 # Print the report without failing, so `make all` shows the whole pipeline.
-preflight-report: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine_sprout/soc.dtsi
+preflight-report: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine-sprout/soc.dtsi
 	-$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
 		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
-		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
+		--boardpkg $(OUT)/jasmine-sprout/soc.dtsi \
 		--patch patches/jasmine_sprout-xnuloader.patch
 
 # The gate: this one fails while there are errors, and it is what has to pass before an
@@ -77,10 +77,10 @@ preflight-report: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/
 # package, and the payload carve-out is in the loader.  Without them the gate fails on
 # the reference phone's gic_redist -- which is the honest answer, since that is what
 # would actually run.
-check: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine_sprout/soc.dtsi
+check: $(OUT)/payload.bin $(OUT)/boot.img $(OUT)/bootshim.bin $(OUT)/jasmine-sprout/soc.dtsi
 	$(MIA) preflight --dtb $(DTB) --payload $(OUT)/payload.bin \
 		--bootimg $(OUT)/boot.img --shim $(OUT)/bootshim.bin \
-		--boardpkg $(OUT)/jasmine_sprout/soc.dtsi \
+		--boardpkg $(OUT)/jasmine-sprout/soc.dtsi \
 		--patch patches/jasmine_sprout-xnuloader.patch
 
 # Regenerate the loader patch from a pristine copy of upstream's window.c.  The patch is
