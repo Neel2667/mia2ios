@@ -46,8 +46,10 @@ bootimg: $(OUT)/boot.img
 
 $(OUT)/boot.img: $(OUT)/bootshim.bin
 	$(MIA) bootimg --out $@ --kernel $(OUT)/bootshim.bin \
-		--dtb $(DTB) --header-version 2 \
-		--base 0x80000000 --page-size 4096 \
+		--dtb $(DTB) --header-version 0 \
+		--base 0 --page-size 4096 --os-version 0x1200012C \
+		--gzip-kernel --append-dtb \
+		--ramdisk tests/fixtures/noop-ramdisk.bin \
 		--cmdline "debug=0x8 serial=3"
 
 # Generate the board package the common kernel builds from.  Drop the result into

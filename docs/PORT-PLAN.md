@@ -6,6 +6,7 @@ the checks get progressively more expensive to fail — which is the point.
 ```
 M0  facts        the phone's own tree read, the boot-args derived      ./mia report
 M1  the shim     a shim that runs, on this phone's memory map           ./mia vm
+                 **PROVEN ON REAL SILICON -- see M1 below**
 M2  preflight    every image checked before it is handed to fastboot    ./mia preflight
 M3  the loader   the XNU loader built for this board's platform table   (upstream)
 M4  the kernel   XNU built for SDM660, 4 KB pages, 8 cores              (upstream)
@@ -32,7 +33,7 @@ soc_imem=0x14600000       soc_ipa_stream=0x19c0     soc_ipa_stream_uc=0x19c2
 That equality is the evidence that the reader is right, and it is the only evidence
 anyone has without the phone in hand.
 
-## M1 — the shim (done, in the VM)
+## M1 — the shim (**done, and proven on real silicon**)
 
 `vm/shim.S` is assembled by Keystone and run by `./mia vm`. It reads the tree, walks the
 payload, reads the distributor, reads the timer, and reports.
@@ -40,6 +41,29 @@ payload, reads the distributor, reads the timer, and reports.
 **Check:** `./mia vm` exits 0 and prints `handoff  tree, payload, gic, timer: all read`.
 A shim that writes into 0x85600000-0x95000000 faults instead — that is the negative
 test, and it is the one that would have caught the class of bug that bricks phones.
+
+### It ran on the phone
+
+On 2026-12-23 the header of the phone's own `/dev/disk/by-partlabel/boot_a` was read off
+the device, `out/boot.img` was rebuilt to match it, and `fastboot boot` was run:
+
+```
+Sending 'boot.img' (528 KB)  OKAY
+Booting                      OKAY
+```
+
+**A bright green bar appeared on the Mi A2's LCD.** That bar is `paint_splash()` writing
+`0xFF00FF00` into `0x9d400000`, the splash framebuffer, from `vm/shim.S` — bare-metal
+AArch64 code, on real SDM660 silicon, with **zero bytes written to storage**.
+
+This is the milestone that turns "the toolchain is self-consistent" into "our code
+executes on the phone". It is also the first time anything in this repository has been
+shown to run on the device at all.
+
+**What it does not prove:** that XNU boots, that iOS boots, or that the phone can run
+either. The shim is a few hundred bytes of assembly that paints a rectangle. M3 to M7
+are all still ahead, and the external blockers (the iPhoneOS SDK, an IPSW, and the
+unpublished parts of upstream's tree) are unchanged.
 
 **Not done:** the shim does not start a loader, because there is no loader binary for
 this board. That is M3.
@@ -118,6 +142,29 @@ fastboot boot out/boot.img
 
 Nothing is written. If the image is wrong the phone reboots into Android.
 
+**The recipe that works** is the one M1 was proven with, and `make bootimg` now builds
+exactly it:
+
+| Field | Value | Why |
+|---|---|---|
+| `header_version` | 0 | v0 with an appended DTB is what `boot_a` uses. v2 was accepted by `fastboot` but produced nothing on screen; v0 with a *separate* DTB was rejected outright. |
+| `base` | `0x00000000` | so `kernel_addr = 0x8000`, `ramdisk_addr = 0x01000000`, `second_addr = 0x00F00000`, `tags_addr = 0x00000100` |
+| `page_size` | 4096 | Qualcomm's, not AOSP's 2048 |
+| `os_version` | `0x1200012C` | as `boot_a` has it |
+| kernel | `gzip(shim) + dtb` | `Image.gz-dtb`; v0 has no `dtb_size`/`dtb_addr`, so the tree travels inside the kernel |
+| ramdisk | `noop\n` | non-empty: ABL refuses an image with an empty one |
+
+**What was tried and did not work,** recorded so it is not retried:
+
+| Attempt | Result |
+|---|---|
+| v0, empty ramdisk, DTB appended | `Invalid Boot image Header: Bad Buffer Size` |
+| v2, old 9-u32 header | `Booting OKAY`, screen stuck on the Android One logo |
+| v2, corrected 10-u32 header | `Booting OKAY`, screen stuck on the Android One logo |
+
+The two v2 runs behaved identically, which is what ruled the header layout out as the
+cause of the stuck logo and pointed at the v0 + `Image.gz-dtb` recipe instead.
+
 **Check:** the console shows the shim's banner, then the loader's, then the kernel's.
 **Before this step, `./mia preflight` must report zero errors.** That is the gate.
 
@@ -153,7 +200,9 @@ erases Android's data. That is the step to be careful about, and it is the last 
   1.5–2 GB; a 4 GB phone should fit, but nobody has tried.
 - If the Kryo 260's A53 cores cannot run the 4 KB-page kernel XNU needs. The Snapdragon
   685 port proves 4 KB pages work on A73/A53-class cores, so this is probably fine.
-- If `fastboot boot` on this phone's ABL refuses an image whose header it does not like.
-  That is what the reference project's `mkboot.py` header quirk is about: it works
-  because ABL ignores the header. This toolchain writes the AOSP-correct header, which
-  is the safer bet, but it is untested on this phone.
+- ~~If `fastboot boot` on this phone's ABL refuses an image whose header it does not
+  like.~~ **Answered, and the answer is the opposite of what this bullet assumed.** ABL
+  *does* check the header: a v0 image with a DTB appended but no ramdisk was rejected
+  with `Invalid Boot image Header: Bad Buffer Size`. It does not ignore the header, and
+  the reference project's `mkboot.py` quirk is not what makes it work. What works is
+  matching the phone's own `boot_a` header, which `make bootimg` now does.

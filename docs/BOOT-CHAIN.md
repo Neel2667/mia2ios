@@ -39,7 +39,7 @@ would have done:
 
 | What a UEFI would do | What the shim must do instead |
 |---|---|
-| Hand over a memory map | Read it, or be told it: the RAM is 0x80000000, 4 GiB, and the firmware owns 0x85600000-0x95000000 |
+| Hand over a memory map | Read it, or be told it: the RAM is 0x80000000-0x17E4C0000 in two banks, and the firmware owns 0x85600000-0x95000000 |
 | Hand over a framebuffer | Nothing yet: the display is not driven, so the kernel draws nothing |
 | Hand over the device tree | Pass the bootloader's tree straight through, or patch it in place |
 | Start `loader.efi` | Start the loader directly, with the environment in registers |
@@ -56,14 +56,19 @@ block, and claims it for the kernel.
 
 | | reference phone (`redwood`) | this phone (`jasmine_sprout`) |
 |---|---|---|
-| RAM | 0x80000000, 12 GiB → ends at 0x380000000 | 0x80000000, **4 GiB** → ends at 0x180000000 |
-| `PAYLOAD_BASE` | 0xF0000000 — **inside** the RAM (10.25 GiB below its top) | 0xF0000000 — **inside** the RAM (2.25 GiB below its top) |
+| RAM | 0x80000000, 12 GiB → ends at 0x380000000 | 0x80000000, **0xFE4C0000 (4068.75 MiB)** → ends at **0x17E4C0000**, not 0x180000000 |
+| `PAYLOAD_BASE` | 0xF0000000 — **inside** the RAM (10.25 GiB below its top) | 0xF0000000 — **inside** the RAM (2.22 GiB below its top), in the first of two banks |
 
 **The address is inside the RAM on both phones.** An earlier version of this document
 said 0xF0000000 was "above the RAM" on the reference phone and "the last 16 MiB of the
 RAM" on this one. Both were wrong: 0xF0000000 is 3.75 GiB, which is inside 12 GiB of RAM
-starting at 2 GiB, and the last 16 MiB of this phone's RAM is 0x17F000000-0x180000000,
+starting at 2 GiB, and the last 16 MiB of this phone's RAM is 0x17D4C0000-0x17E4C0000,
 not 0xF0000000.
+
+The RAM figure itself was also wrong. It is not 4 GiB: the live `/memory/reg` has two
+banks, `0x80000000` of 2 GiB and `0x100000000` of 2020.75 MiB, and the top 0x1B40000
+(27.25 MiB) of the nominal 4 GiB window is absent. The total is 0xFE4C0000. See
+`docs/HARDWARE.md` section 6 for the live tree.
 
 What keeps the payload safe is not the address. It is `choose_window`, in
 `arch/arm64/boot/src/window.c`, which splits the largest free block around the payload
@@ -97,7 +102,7 @@ the loader takes by default, and the patch closes the one path that bypasses it.
    `MAX_MEM_SIZE` without looking at the payload reservation at all. A `physbase=` inside
    the RAM would have put the kernel's window over the payload. The patch applies the same
    split there.
-2. **`MAX_MEM_SIZE` is 7.75 GB and this phone has 4 GiB.** A forced base near the top of
+2. **`MAX_MEM_SIZE` is 7.75 GB and this phone has 4068.75 MiB.** A forced base near the top of
    the RAM asked for a window running past the end of the RAM, and
    `allocate_pages(AllocateAddress, ...)` then failed with "no free range". The patch
    clamps a forced window to the RAM the memory map actually offers.
